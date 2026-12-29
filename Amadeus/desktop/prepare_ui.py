@@ -20,7 +20,7 @@ def html_source(source: str) -> str:
                             "提醒会在应用内显示，关闭期间错过的提醒会在下次启动时补发。")
     source = source.replace("只在页面可见", "只在窗口可见")
     source = replace_html(source, "配置仅保存到本机 api.json，密钥为明文。保存时不会发送请求。",
-                          '接口配置保存在本机 <span style="overflow-wrap:anywhere">%LOCALAPPDATA%/Amadeus/api.json</span>。'
+                          '便携模式的配置保存在程序旁的 Amadeus/api.json。普通模式保存在本机 <span style="overflow-wrap:anywhere">%LOCALAPPDATA%/Amadeus/api.json</span>。'
                           '密钥以明文保存。保存时不会发送请求。')
     # Match the web server's local-only resource policy for the virtual host.
     return replace_html(source, '<meta charset="utf-8">', """<meta charset="utf-8">

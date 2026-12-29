@@ -1,12 +1,12 @@
 import {request} from './transport.js';
 
-// A reply uses a single Web Audio source. Its audio clock also drives the captions and pose.
+// The Web Audio clock also drives the captions and pose.
 let ctx, analyser, current, animation, turn, token = 0, recordCtx, stream, node, micGen = 0;
 const wave = document.querySelector('#wave');
 const painter = wave.getContext('2d');
 let envelope, demo;
 export const busy = () => !!turn;
-export const playing = () => !!current?.src;
+export const playing = () => !!current?.append;
 export const presenting = () => !!current;
 export const sampling = () => !!current?.sample;
 export const replayId = () => turn?.replay ? turn.id : null;
@@ -47,51 +47,72 @@ export async function prepare() {
   paint(0);
   document.querySelector('#sample time').textContent = '0:' + String(Math.round(demo.duration)).padStart(2,'0');
 }
-function play(buffer, sample, ui, batch=null, offsets=[]) {
-  const src = ctx.createBufferSource();
-  src.buffer = buffer;
-  src.connect(analyser);
+// Schedule each newly available buffer against a common audio clock. The next
+// segment can start on the very next sample without waiting for an end event.
+function play(buffer, sample, ui, batch=null, offsets=null, index=0) {
+  const live = new Set(), timeline = [];
   const bytes = new Float32Array(analyser.fftSize);
-  return new Promise((resolve,reject) => {
-    const ended = (natural=true) => {
-      if (current?.src === src) {
-        cancelAnimationFrame(animation);
-        current = null;
-        src.disconnect();
-        if (sample) paint(0);
-        ui.level(0);
-        if (batch) ui.line(null,natural);
-        ui.state();
-      }
-      resolve();
-    };
-    src.onended = () => ended();
-    const start = ctx.currentTime;
-    function frame() {
-      if (current?.src !== src) return;
-      const elapsed = ctx.currentTime - start;
-      if (batch) {
-        let i = batch.index;
-        while (i+1 < offsets.length && elapsed >= offsets[i+1]) i++;
-        if (i !== batch.index) {
-          batch.index = i;
-          const seconds = (offsets[i+1] ?? buffer.duration) - offsets[i];
-          ui.line({...batch.cues[i],seconds,more:i+1<offsets.length});
-        }
-      }
-      analyser.getFloatTimeDomainData(bytes);
-      let sum = 0;
-      for (const v of bytes) sum += v*v;
-      ui.level(Math.min(1, Math.sqrt(sum / bytes.length) * 8));
-      if (sample) paint(elapsed / buffer.duration);
-      animation = requestAnimationFrame(frame);
+  let until = 0, cursor = -1, resolve;
+  const complete = new Promise(done=>{resolve=done;});
+  function ended(natural=true) {
+    if (current?.ended !== ended) return;
+    current = null;
+    cancelAnimationFrame(animation);
+    for (const src of live) {
+      src.stop();
+      src.disconnect();
     }
-    try { src.start(); }
-    catch (error) { src.disconnect();reject(error);return; }
-    current = {src, sample, ended};
-    frame();
+    live.clear();
+    if (sample) paint(0);
+    ui.level(0);
+    if (batch) ui.line(null,natural);
     ui.state();
-  });
+    resolve();
+  }
+  function append(part, i, joined=null) {
+    const src = ctx.createBufferSource();
+    src.buffer = part;
+    src.connect(analyser);
+    const rate = part.sampleRate;
+    const from = i && !joined ? boundary(part.getChannelData(0),false,rate)/rate : 0;
+    const trim = batch && !joined && (i+1<batch.cues.length || !batch.final);
+    const tail = trim ? boundary(part.getChannelData(0),true,rate)/rate : 0;
+    const duration = part.duration - from - tail;
+    const start = Math.max(ctx.currentTime,until);
+    src.onended = () => {
+      if (!live.delete(src)) return;
+      src.disconnect();
+      if (!live.size) ended();
+    };
+    try { src.start(start,from,duration); }
+    catch (e) { src.disconnect(); throw e; }
+    live.add(src);
+    until = start + duration;
+    const markers = joined || [0];
+    markers.forEach((at,n)=>timeline.push({i:i+n, start:start+at,
+      seconds:(markers[n+1] ?? duration)-at}));
+  }
+  function frame() {
+    if (current?.ended !== ended) return;
+    while (cursor+1 < timeline.length && ctx.currentTime >= timeline[cursor+1].start) cursor++;
+    const line = timeline[cursor];
+    if (batch && line && line.i !== batch.index) {
+      batch.index = line.i;
+      ui.line({...batch.cues[line.i],seconds:line.seconds,more:!batch.final||line.i+1<batch.cues.length,
+               elapsedSeconds:()=>Math.max(0,ctx.currentTime-line.start)});
+    }
+    analyser.getFloatTimeDomainData(bytes);
+    let sum = 0;
+    for (const v of bytes) sum += v*v;
+    ui.level(Math.min(1, Math.sqrt(sum / bytes.length) * 8));
+    if (sample) paint((ctx.currentTime-timeline[0].start) / buffer.duration);
+    animation = requestAnimationFrame(frame);
+  }
+  append(buffer,index,offsets);
+  current = {append, sample, ended};
+  frame();
+  ui.state();
+  return complete;
 }
 
 function readCaption(cue, ui) {
@@ -105,7 +126,7 @@ function readCaption(cue, ui) {
       }
       resolve();
     };
-    const duration = Math.min(6500, Math.max(1300, 480 + 145 * (cue.zh || cue.ja).length));
+    const duration = Math.min(18000, Math.max(1300, 480 + 145 * (cue.zh || cue.ja).length));
     const timer = setTimeout(ended, duration);
     current = {ended};
     ui.level(0);
@@ -118,26 +139,19 @@ export function cut() {
   token++;
   turn?.controller.abort();
   turn = null;
-  if (current) {
-    const old = current;
-    old.ended(false);
-    old.src?.stop();
-  }
+  current?.ended(false);
 }
 
 export function mute() {
-  if (!turn || !turn.voiced) return;
+  if (!turn?.voiced) return;
   const batch = turn;
-  if (batch.replay) { cut();return; }
-  if (!batch.final) {
-    batch.controller.abort();
-    batch.voiced = false;
-    batch.ready = [];
-    return;
-  }
-  const remaining = batch.cues.slice(batch.index+1);
-  cut();
-  if (remaining.length) enqueue(remaining,false,batch.ui);
+  if (batch.replay) return cut();
+  batch.controller.abort();
+  batch.voiced = false;
+  batch.parts = [];
+  batch.ready = [];
+  current?.ended(false);
+  advance(batch);
 }
 export async function audition(ui) {
   unlock();
@@ -209,84 +223,107 @@ function remember(id, track) {
 
 function newTurn(ui, voiced, replay=false, id=null) {
   return {ui, voiced, replay, id, controller:new AbortController(), index:-1, final:false,
-          ready:[], cues:[], decoded:0};
+          ready:[], parts:[], scheduled:0, cues:[], decoded:0};
+}
+
+// The server already groups sentences. Split a long clause only at a natural
+// pause. Never cut a word, number or quotation just to meet a character limit.
+function speechParts(cue) {
+  const {zh,ja} = cue;
+  if (ja.length<=40 || !zh || /[「『“（]/u.test(ja)) return [cue];
+  const pauses = [...zh.matchAll(/[、，；。！？]/gu)].map(m=>m.index+1).filter(i=>i<zh.length-1);
+  // Only split at corresponding pauses in both languages. The display
+  // paginator may use tighter word boundaries; never read those as separate clips.
+  for (const mark of ja.matchAll(/[、，；]/gu)) {
+    const j = mark.index+1;
+    if (j<12 || j>36 || ja.length-j<12) continue;
+    const error = i=>Math.abs(i/zh.length-j/ja.length);
+    const i = pauses.sort((a,b)=>error(a)-error(b))[0];
+    if (i && error(i)<.16) {
+      return [{...cue,zh:zh.slice(0,i),ja:ja.slice(0,j)},
+              {...cue,zh:zh.slice(i),ja:ja.slice(j)}];
+    }
+  }
+  return [cue];
 }
 
 function stage(batch, cues) {
   const {signal} = batch.controller;
-  for (const cue of cues) {
-    if (!cue.ja) continue;
-    batch.cues.push(cue);
-    if (!batch.voiced) continue;
-    // One request may be queued while the local GPU is working. Avoid timing
-    // out a long reply by sending every request to the serial worker at once.
-    const previous = batch.ready.at(-2);
-    const ready = (async()=>{
-      if (previous) await previous;
-      if (signal.aborted || batch.failed) return null;
-      try {
-        const part = await synthesize(cue,signal);
-        if (signal.aborted) return null;
-        batch.decoded++;
-        batch.ui.state();
-        return part;
-      } catch (error) {
-        if (!signal.aborted) batch.failed = error;
-        return null;
-      }
-    })();
-    batch.ready.push(ready);
-  }
-}
-
-async function present(batch, cached=null) {
-  const {ui} = batch;
-  batch.final = true;
-  try {
-    if (batch.voiced && batch.cues.length) {
-      try {
-        let track = cached;
-        if (!track) {
-          const buffers = await Promise.all(batch.ready);
-          if (turn !== batch) return;
-          if (batch.failed) throw batch.failed;
-          track = {...joinSpeech(buffers), cues:batch.cues};
-          batch.ready = [];
+  for (const original of cues) {
+    if (!original.ja) continue;
+    for (const cue of batch.voiced ? speechParts(original) : [original]) {
+      const index = batch.cues.push(cue)-1;
+      if (!batch.voiced) continue;
+      // Keep at most one request waiting behind the GPU's current sentence.
+      const previous = batch.ready.at(-2);
+      batch.ready.push((async()=>{
+        if (previous) await previous;
+        if (signal.aborted || batch.failed) return;
+        try {
+          const part = await synthesize(cue,signal);
+          if (signal.aborted) return;
+          batch.parts[index] = part;
+          batch.decoded++;
+        } catch (error) {
+          if (signal.aborted) return;
+          batch.failed = error;
         }
-        remember(batch.id,track);
-        await play(track.buffer,false,ui,batch,track.offsets);
-        return;
-      } catch (error) {
-        if (turn !== batch) return;
-        ui.error(error.message || '语音不可用，本次仅显示字幕。');
-        if (batch.replay) return;
-      }
-    }
-    // A failed line must never leave a hole in an otherwise voiced reply.
-    batch.voiced = false;
-    for (const [i,cue] of batch.cues.entries()) {
-      if (turn !== batch) return;
-      batch.index = i;
-      await readCaption(cue,ui);
-    }
-  } finally {
-    if (turn === batch) {
-      turn = null;
-      ui.state();
+        advance(batch);
+      })());
     }
   }
 }
 
-// Streamed lines can begin synthesis immediately. A final frame (even with
-// no extra cues) seals the list. No sound or pose starts before that barrier.
+function finish(batch) {
+  if (turn !== batch) return;
+  turn = null;
+  batch.ui.state();
+}
+
+// Drain the contiguous decoded prefix immediately, even while the model is
+// generating later lines. A late final message seals the cache, not playback.
+function advance(batch) {
+  if (turn !== batch) return;
+  const {ui} = batch;
+  if (batch.voiced) {
+    while (!batch.failed && batch.parts[batch.scheduled]) {
+      const i = batch.scheduled, part = batch.parts[i];
+      try {
+        if (current) current.append(part,i);
+        else play(part,false,ui,batch,null,i).then(()=>advance(batch));
+        batch.scheduled++;
+      } catch (e) {
+        batch.failed = e;
+      }
+    }
+    if (current) return;
+    if (batch.failed) {
+      batch.controller.abort();
+      batch.voiced = false;
+      ui.error(batch.failed.message || '本句语音不可用，余下内容仅显示字幕。');
+      if (batch.replay) return finish(batch);
+      batch.index = batch.scheduled-1;
+    } else {
+      if (!batch.final || batch.scheduled < batch.cues.length) return;
+      if (batch.id && batch.parts.length) remember(batch.id,{...joinSpeech(batch.parts), cues:batch.cues});
+      return finish(batch);
+    }
+  }
+  if (current || !batch.final) return;
+  if (batch.index+1 < batch.cues.length) {
+    readCaption(batch.cues[++batch.index],ui).then(()=>advance(batch));
+  } else finish(batch);
+}
+
 export function enqueue(cues, voiced, ui, {final=true,id=null}={}) {
   if (turn?.final) cut();
   const batch = turn ??= newTurn(ui,voiced);
   stage(batch,cues);
   if (final) {
     batch.id = id;
-    void present(batch);
+    batch.final = true;
   }
+  advance(batch);
   ui.state();
 }
 
@@ -297,14 +334,18 @@ export async function replay(id, load, ui) {
   ui.state();
   try {
     const cached = saved.get(id);
-    if (cached) batch.cues = cached.cues;
-    else {
-      const cues = await load(batch.controller.signal);
-      if (turn !== batch) return;
-      if (!cues.length) throw Error('这条回复没有可播放的日语。');
-      stage(batch,cues);
+    if (cached) {
+      batch.cues = cached.cues;
+      batch.final = true;
+      play(cached.buffer,false,ui,batch,cached.offsets).then(()=>finish(batch));
+      return;
     }
-    void present(batch,cached);
+    const cues = await load(batch.controller.signal);
+    if (turn !== batch) return;
+    if (!cues.length) throw Error('这条回复没有可播放的日语。');
+    stage(batch,cues);
+    batch.final = true;
+    advance(batch);
   } catch (error) {
     if (turn !== batch) return;
     turn = null;

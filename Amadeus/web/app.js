@@ -1,4 +1,5 @@
 import {icon} from './icons.js';
+import {createCaptions,splitPairs} from './captions.js';
 import * as audio from './audio.js';
 import {mountLab} from './lab/mount.js';
 import {createCamera} from './camera.js';
@@ -55,14 +56,107 @@ const camera=createCamera({
 });
 const labContext=()=>avatar?.labContext?.() ?? null;
 function messageView(){
+  // If a frame fails to capture, never silently upgrade the text fallback.
+  const chatOnly=camera.active;
   const frame=camera.snapshot();
-  return frame ? {lab:labContext(),camera:frame,provider:state.brain.provider} : {lab:labContext()};
+  return frame ? {lab:labContext(),camera:frame,provider:state.brain.provider} : {lab:labContext(),chatOnly};
 }
 function send(op,data={}) {
   if (call?.send({op,...data})) return true;
   toast('本地服务正在重新连接。');
   return false;
 }
+const countText=value=>Number.isFinite(value)?value.toLocaleString('zh-CN'):'—';
+const runKinds={chat:'对话',work:'任务',proactive:'主动开场',invited:'邀请开场',memory:'记忆整理'};
+const threadModes={new:'新建会话',continued:'继续会话',resumed:'恢复会话'};
+const percent=(used,total)=>Number.isFinite(used)&&total>0?(used*100/total).toFixed(1)+'%':'—';
+const outcomes={done:'完成',failed:'失败',interrupted:'已中断',running:'进行中'};
+let runClock, runStart=0;
+function runProgress(stage,info){
+  const codex=state?.brain.base==='codex://local';
+  if(!runClock){
+    runStart=performance.now();
+    const tick=()=>{id('runTime').textContent=((performance.now()-runStart)/1000).toFixed(1)+' 秒';};
+    tick();
+    runClock=setInterval(tick,200);
+  }
+  id('runState').hidden=false;
+  id('runStage').textContent=stage;
+  const meta=[codex?'GPT-6.3 Astra · High':state.brain.model];
+  if(info?.access==='full')meta.push('完全访问');
+  if(info?.tools)meta.push('工具 '+info.tools+' 次');
+  if(info?.usage)meta.push(countText(info.usage.totalTokens)+' tokens');
+  if(codex && !info?.tools && !info?.usage)meta.push(threadModes[info?.mode]||(info?.threadId?'独立任务':state.brain.codex_history?'本机 Codex':'临时会话'));
+  id('runMeta').textContent=meta.join('  ·  ');
+}
+function clearProgress(){
+  clearInterval(runClock);runClock=null;
+  id('runState').hidden=true;
+}
+on('runStop',()=>cut(true));
+
+function contextLine(parent,context){
+  if(!context?.limit)return;
+  const label='上下文约 '+percent(context.used,context.limit)+' · '+countText(context.used)+' / '+countText(context.limit);
+  add(parent,'small','context-label',label);
+  const meter=add(parent,'progress','context-meter');
+  meter.max=context.limit;meter.value=context.used;
+  meter.setAttribute('aria-label',label);
+}
+function usageRow(parent,info,archive=false){
+  const section=add(parent,'details','usage-row');
+  const u=info.usage;
+  const summary=add(section,'summary','');
+  const heading=archive?date(info.started,true)+' · '+runKinds[info.kind]+' · '+outcomes[info.status]:'Codex';
+  add(summary,'span','',heading);
+  add(summary,'span','',info.seconds.toFixed(1)+' 秒 · '+(u?countText(u.totalTokens)+' tokens':'用量未返回'));
+  add(section,'div','usage-model',info.model+' · '+info.effort+(info.access==='full'?' · 完全访问':'')+' · 工具 '+info.tools+' 次');
+  if(u){
+    const grid=add(section,'dl','usage-grid');
+    for(const [label,key] of [['输入','inputTokens'],['含缓存命中','cachedInputTokens'],['输出','outputTokens'],['含推理','reasoningOutputTokens']]){
+      add(grid,'dt','',label);add(grid,'dd','',countText(u[key]));
+    }
+  }
+  if(Number.isFinite(u?.cachedInputTokens) && Number.isFinite(u.inputTokens)){
+    add(section,'div','usage-cache','缓存命中 '+percent(u.cachedInputTokens,u.inputTokens)+
+      ' · 未缓存输入 '+countText(u.inputTokens-u.cachedInputTokens));
+  }
+  contextLine(section,info.context);
+  if(info.mode)add(section,'div','usage-mode',threadModes[info.mode]+(info.compacted?' · 已压缩上下文':''));
+  if(info.threadId){
+    add(section,'div','usage-name',info.name||'本机 Codex 线程');
+    add(section,'code','usage-id',info.threadId);
+    const button=add(section,'button','replay','复制线程 ID');
+    button.type='button';
+    button.onclick=async()=>{
+      try{await navigator.clipboard.writeText(info.threadId);button.textContent='已复制';}
+      catch{button.textContent='请选择上方 ID 手动复制';}
+    };
+  }else add(section,'div','usage-name','无已保存的 Codex 线程');
+}
+async function showUsage(){
+  const dialog=id('usageDialog'), list=id('usageList'), totals=id('usageTotals');
+  if(!dialog.open)dialog.showModal();
+  totals.replaceChildren();list.textContent='正在读取本机记录…';
+  try{
+    const data=await api('codex-usage?session='+encodeURIComponent(pageSession||state.session));
+    totals.replaceChildren();list.replaceChildren();
+    add(totals,'small','',data.requests+' 次请求 · '+data.reported+' 次有用量');
+    add(totals,'strong','',countText(data.total)+' tokens');
+    add(totals,'small','','输入 '+countText(data.input)+'   /   输出 '+countText(data.output));
+    if(Number.isFinite(data.cached)&&data.measured>0){
+      add(totals,'div','usage-cache','缓存命中 '+percent(data.cached,data.measured)+' · 未缓存输入 '+countText(data.measured-data.cached));
+      add(totals,'small','','已命中 '+countText(data.cached)+' / '+countText(data.measured)+' 个输入 token（有缓存统计）');
+    }
+    contextLine(totals,data.context);
+    if(!data.recent.length)list.textContent='本会话还没有用量记录。旧版本的记录无法补回。';
+    for(const item of data.recent)usageRow(list,item,true);
+  }catch(error){list.textContent=error.message;}
+}
+on('usageOpen',showUsage);
+on('usageRefresh',showUsage);
+on('usageClose',()=>id('usageDialog').close());
+
 function status() {
   const connected=!!call?.ready;
   if(replayButton && audio.replayId()===null){
@@ -74,7 +168,7 @@ function status() {
     pending||audio.busy()?'thinking':mic?'listening':'idle';
   avatar?.setState(mode);
   if(finalCaption&&!audio.busy()&&!audio.presenting()){
-    caption(finalCaption.zh,finalCaption.ja);
+    if(id('captions').hidden)caption(finalCaption.zh,finalCaption.ja);
     finalCaption=null;
   }
   id('link').textContent=!connected?'重新连接中':audio.playing()?'正在说话':voiceStart?'语音加载中':
@@ -93,16 +187,16 @@ function status() {
   id('startTopic').disabled=!connected||!currentSession()||pending||!!draft.value||speaking||starting||audio.busy()||audio.playing()||!!voiceStart;
   if(!audio.busy()&&!audio.presenting())autoPlaying=false;
 }
+const subtitles=createCaptions(id('captions'),id('sub'),id('jp'));
 function caption(zh='',ja='') {
-  id('captions').hidden=!zh;
-  id('sub').textContent=zh;
-  id('jp').textContent=ja;
-  id('captions').scrollTop=id('captions').scrollHeight;
+  subtitles.show(zh||ja ? {zh,ja} : null);
 }
 const ui={state:status,level:v=>avatar?.setMouth(v),error:toast,line:(cue,natural=false)=>{
   currentCue=cue;
   avatar?.setCue(cue,natural);
-  if(cue) caption(cue.zh,cue.ja);
+  if(cue) subtitles.show(cue);
+  else if(natural) subtitles.finish();
+  else caption();
 }};
 function cut(sendStop=false) {
   if(sendStop && pending) {mutedUntilAccepted=true; send('stop');}
@@ -112,6 +206,7 @@ function cut(sendStop=false) {
   avatar?.setCue(null);
   avatar?.setMouth(0);
   pending=false;
+  clearProgress();
   autoThinking=autoPlaying=false;
   partial?.remove(); partial=null;
   caption();
@@ -163,8 +258,8 @@ on('sound',async()=>{
   status();
   toast('正在加载 RE:BOOT 日语语音，首次启动需要一点时间。');
   try {
-    await api('voice/start','POST',undefined,voiceStart.signal);
-    if(ticket===voiceTicket) toast('日语语音已就绪，生成回复时会自动朗读。');
+    const ready=await api('voice/start','POST',undefined,voiceStart.signal);
+    if(ticket===voiceTicket) toast('日语语音已就绪'+(ready?.voice_device==='cuda'?' · GPU 加速':'')+'，回复时会自动朗读。');
   } catch(e) {
     if(ticket!==voiceTicket)return;
     readAloud=false;
@@ -231,6 +326,22 @@ function replayMessage(message,button){
   replayLabel(button,true);
   audio.replay(message.id,signal=>api('playback/'+message.id,'GET',undefined,signal),ui);
 }
+function speechText(box,zh='',ja=''){
+  // Keep each translation under the corresponding spoken text, including
+  // during streaming. The whole answer remains selectable in the transcript.
+  const pairs=splitPairs(zh,ja,23,28);
+  while(box.childElementCount>pairs.length)box.lastElementChild.remove();
+  for(const [i,pair] of pairs.entries()){
+    let group=box.children[i];
+    if(!group){
+      group=add(box,'div','speech-pair');
+      add(group,'div','msg');
+      add(group,'div','lang').lang='ja';
+    }
+    if(group.firstChild.textContent!==pair.zh)group.firstChild.textContent=pair.zh;
+    if(group.lastChild.textContent!==pair.ja)group.lastChild.textContent=pair.ja;
+  }
+}
 function entry(m, parent=thread) {
   const box=add(parent,'article','entry '+m.role+' '+m.origin);
   if(m.id)box.dataset.messageId=m.id;
@@ -248,8 +359,21 @@ function entry(m, parent=thread) {
       button.onclick=()=>replayMessage(m,button);
     }
   }
-  add(box,'div','msg',m.zh);
-  if(m.role==='assistant') add(box,'div','lang',m.ja).lang='ja';
+  if(m.role==='assistant' && (m.ja || !m.id))speechText(add(box,'div','spoken'),m.zh,m.ja);
+  else add(box,'div','msg',m.zh);
+  if(m.detail){
+    const panel=add(box,'details','codex-detail');
+    add(panel,'summary','','完整回答 · Codex');
+    add(panel,'pre','',m.detail);
+    const copy=add(panel,'button','replay','复制正文');
+    copy.type='button';
+    copy.onclick=async()=>{
+      try{await navigator.clipboard.writeText(m.detail);toast('已复制正文');}
+      catch{toast('请选中正文后手动复制。');}
+    };
+    panel.open=true;
+  }
+  if(m.activity)usageRow(box,m.activity);
   return box;
 }
 function trimLiveHistory(){
@@ -298,6 +422,7 @@ function receive(d) {
         send('view',{turn:d.turn,...context});
       }
       mutedUntilAccepted=false;cut();speaking=false;pending=state.brain.configured&&!d.local;
+      if(pending)runProgress(state.brain.base==='codex://local'?'正在连接 Codex':'正在思考');
       pageSession=null;
       id('intro').hidden=true;
       entry(d.message).dataset.turn=d.turn;
@@ -308,19 +433,24 @@ function receive(d) {
     }
     case 'thinking':
       mutedUntilAccepted=false;cut();pending=true;
+      runProgress('正在准备话题');
       autoThinking=d.origin==='proactive';
       if(autoThinking && (occupied() || (background()&&!state.prefs.background)))send('defer');
       break;
+    case 'progress':
+      if(pending&&!mutedUntilAccepted)runProgress(d.stage,d.activity);
+      break;
     case 'delta':
       if(mutedUntilAccepted)return;
+      if(pending)id('runStage').textContent='正在生成回答';
       id('toast').hidden=true;
       if(d.attached)thread.querySelector('.user[data-turn="'+d.turn+'"] time')?.append(' · 已附图');
       if(!partial) partial=entry({role:'assistant',origin:'chat',created_at:seconds(),...d});
-      partial.querySelector('.msg').textContent=d.zh;
-      partial.querySelector('.lang').textContent=d.ja;
+      else speechText(partial.querySelector('.spoken'),d.zh,d.ja);
       if(d.cues?.length) audio.enqueue(d.cues,readAloud,ui,{final:false});
       bottom();break;
     case 'done':
+      clearProgress();
       pending=autoThinking=false;
       partial?.remove();partial=null;
       if(d.message) {
@@ -387,7 +517,7 @@ function visibility(){
   }
 }
 function occupied(){
-  return !!(!currentSession()||draft.value||active!=='chat'||id('cameraConsent').open||!id('archive').hidden||!autoScroll||
+  return !!(!currentSession()||draft.value||active!=='chat'||id('cameraConsent').open||id('accessDialog').open||!id('archive').hidden||!autoScroll||
     (pending&&!autoThinking)||speaking||starting||audio.busy()||audio.presenting()||voiceStart);
 }
 document.addEventListener('pointerdown',activity);
@@ -423,8 +553,11 @@ id('composer').onsubmit=e=>{
   e.preventDefault();const text=draft.value.trim();
   if(!text||!currentSession())return;
   if(camera.starting)return toast('摄像头正在开启。请等预览出现再发送，或关闭摄像头后发送文字。');
+  const work=state.brain.base==='codex://local' && text.startsWith('/work ');
+  if(work&&camera.active)return toast('请先关闭摄像头再执行 /work 任务。');
+  if(work&&!confirm('允许 Codex 为本次任务执行命令并写入 Tasks 目录？命令可能读取本地文件。只授权你信任的任务。'))return;
   cut(true);
-  if(send('say',{text,target:state.brain.provider,...messageView()})){draft.value='';draft.oninput();draft.focus();}
+  if(send('say',{text,work,target:state.brain.provider,...messageView()})){draft.value='';draft.oninput();draft.focus();}
 };
 let transcriptRequest=0,archiveRequest=0,switching=false;
 async function transcript(before) {
@@ -443,6 +576,7 @@ async function transcript(before) {
   id('older').hidden=messages.length<100;
   if(messages.length||!before)lastId=messages[0]?.id;
   id('composer').hidden=!!pageSession;
+  renderAccess();
   id('offline').hidden=!!pageSession||state.brain.configured;
   id('new').lastChild.textContent=pageSession?'返回当前对话':'新对话';
   status();
@@ -787,6 +921,90 @@ on('snooze',async()=>{
   }finally{id('snooze').disabled=false;}
 });
 setInterval(()=>{if(active==='plan'&&state)contactStatus();},15000);
+const accessLevels={off:'仅聊天',keyboard:'完全访问 · 仅键盘',voice:'完全访问 · 键盘和语音'};
+let accessTarget;
+function renderAccess(){
+  const grant=state.brain.computer;
+  id('accessStrip').hidden=!grant||!!pageSession;
+  id('computerSetting').hidden=!grant;
+  if(!grant)return;
+  const full=grant.mode!=='off';
+  id('accessName').textContent=full?accessLevels[grant.mode]:'电脑访问 · 仅聊天';
+  id('accessScope').textContent=full?(grant.remember?'已记住授权':'仅本次对话'):'点击更改';
+  id('accessStrip').classList.toggle('unlocked',full);
+  id('accessSettings').textContent=accessLevels[grant.mode];
+}
+function accessPreview(){
+  const full=elements('accessForm').level.value!=='off';
+  id('accessRisk').hidden=!full;
+  id('accessApply').textContent=full?'开启完全访问':'使用仅聊天';
+}
+function openAccess(){
+  const grant=state?.brain.computer;
+  if(!grant||pageSession||switching)return toast('请先回到当前对话。');
+  accessTarget=state.brain.provider;
+  elements('accessForm').level.value=grant.mode;
+  id('accessRemember').checked=grant.remember;
+  accessPreview();
+  id('accessDialog').showModal();
+}
+for(const key of ['accessSettings','accessOpen'])on(key,openAccess);
+for(const key of ['accessClose','accessCancel'])on(key,()=>id('accessDialog').close());
+id('accessForm').onchange=accessPreview;
+id('accessForm').onsubmit=async e=>{
+  e.preventDefault();
+  if(id('accessApply').disabled)return;
+  const mode=elements('accessForm').level.value, full=mode!=='off';
+  if(!id('accessDialog').open||accessTarget!==state.brain.provider||(full&&id('accessRisk').hidden)){
+    id('accessDialog').close();
+    return toast('对话或权限已变化，请重新选择。');
+  }
+  discardMic();
+  cut(true);
+  id('accessApply').disabled=true;
+  try{
+    apply(await api('computer-access','PUT',{mode,confirmed:full,target:accessTarget,
+      remember:full&&id('accessRemember').checked}));
+    toast('当前对话已切换为「'+accessLevels[mode]+'」。');
+  }catch(err){
+    toast(err.message);
+    await refresh();
+  }finally{
+    id('accessDialog').close();
+    id('accessApply').disabled=false;
+  }
+};
+let voicePoll, voiceSaving=false;
+function renderVoice(next){
+  clearTimeout(voicePoll);
+  if(voiceSaving)return;
+  id('voiceMode').value=next.voice_mode||'fast';
+  id('voicePreload').checked=!!next.voice_preload;
+  const status=next.voice_warming?'预热中':next.voice_preload_error?'预热失败，朗读时重试':
+    ({ready:'已就绪',starting:'启动中',off:'按需加载',missing:'未找到环境'})[next.voice];
+  id('tts').textContent='RE:BOOT · v5dev · '+status+(next.voice_device?' · '+next.voice_device.toUpperCase():'');
+  if(active==='settings'&&next.voice_warming){
+    const token=voicePoll=setTimeout(async()=>{
+      if(active!=='settings')return;
+      const update=await api('state');
+      if(token===voicePoll&&active==='settings')renderVoice(update);
+    },2000);
+  }
+}
+async function saveVoice(){
+  if(voiceSaving)return;
+  clearTimeout(voicePoll);
+  const mode=id('voiceMode'), preload=id('voicePreload');
+  voiceSaving=mode.disabled=preload.disabled=true;
+  try{
+    apply(await api('voice/mode','PUT',{mode:mode.value,preload:preload.checked}));
+  }catch(err){toast(err.message);}
+  finally{
+    voiceSaving=mode.disabled=preload.disabled=false;
+    renderVoice(state);
+  }
+}
+id('voiceMode').onchange=id('voicePreload').onchange=saveVoice;
 function apply(next) {
   const switched=state&&state.session!==next.session;
   if(state && (state.brain.provider!==next.brain.provider || switched)){
@@ -800,11 +1018,14 @@ function apply(next) {
     transcript();
     toast('已同步其他窗口切换的对话，发送前请核对。');
   }
+  renderAccess();
+  id('usageOpen').hidden=state.brain.base!=='codex://local';
   id('configError').hidden=!state.brain.config_error;
   contactStatus();
   id('pending').hidden=!state.reminders.length;
   id('offline').hidden=!!pageSession||state.brain.configured;
-  draft.placeholder=state.brain.configured?'和红莉栖说点什么…':'试试“我喜欢喝红茶”';
+  draft.placeholder=state.brain.computer&&state.brain.computer.mode!=='off'?'输入消息或直接安排本机任务…':
+    state.brain.base==='codex://local'?'和红莉栖说话，或键入 /work 执行任务':state.brain.configured?'和红莉栖说点什么…':'试试“我喜欢喝红茶”';
   const box=id('reminders');box.replaceChildren();
   for(const r of state.reminders){
     const item=add(box,'div','record');
@@ -815,7 +1036,7 @@ function apply(next) {
   if(!state.reminders.length)add(box,'p','hint','暂无待办事项。');
   id('asr').textContent=state.asr?'本地双遍识别 · 已就绪':'未安装';
   id('asr').title=state.asr?'X-ASR 实时转写，SenseVoiceSmall 整句复核。音频仅在本机处理。':'';
-  id('tts').textContent='RE:BOOT · v5dev · '+({ready:'已就绪',starting:'启动中',off:'按需加载',missing:'未找到环境'})[state.voice];
+  renderVoice(state);
 }
 async function refresh(){apply(await api('state'));}
 async function view(name){
@@ -840,12 +1061,25 @@ async function view(name){
   if(name==='settings'){
     id('settings').scrollTop=0;
     const f=elements('api');
-    f.base.value=state.brain.base;
-    f.model.value=state.brain.model;f.key.value='';
+    const codex=state.brain.base==='codex://local';
+    f.backend.value=codex?'codex':'http';
+    f.codex_history.checked=state.brain.codex_history!==false;
+    f.base.value=codex?'':state.brain.base;
+    f.model.value=codex?'':state.brain.model;f.key.value='';
     id('keep').hidden=!state.brain.has_key;
     f.keep.checked=state.brain.has_key;
     f.key.oninput=()=>{if(f.key.value)f.keep.checked=false;};
     for(const el of f)el.disabled=state.brain.locked&&el.id!=='testApi';
+    f.backend.onchange=()=>{
+      const local=f.backend.value==='codex';
+      id('httpFields').hidden=local;
+      id('codexNote').hidden=!local;
+      id('codexHistory').hidden=!local;
+      id('apiNote').hidden=local&&!state.brain.locked;
+      for(const el of [f.base,f.model,f.key,f.keep])el.disabled=local||state.brain.locked;
+      clearApiTest();
+    };
+    f.backend.onchange();
     if(state.brain.locked)id('apiNote').textContent='已通过启动环境设置，修改环境变量后重启生效。';
     stylePrefs();
     memoryPrefs();
@@ -869,6 +1103,7 @@ on('configure',async()=>{
 });
 function connectionDraft(){
   const f=elements('api');
+  if(f.backend.value==='codex')return {base:'codex://local',model:'gpt-6.3-astra',key:'',keep_key:false,codex_history:f.codex_history.checked};
   return {base:f.base.value,model:f.model.value,key:f.key.value,keep_key:f.keep.checked};
 }
 let apiTest;

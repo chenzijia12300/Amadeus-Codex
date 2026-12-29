@@ -38,7 +38,7 @@ SKIP_STDLIB = {
 def interpreter(dest: Path):
     cfg = (APP / ".venv/pyvenv.cfg").read_text(encoding="utf-8")
     fields = dict(line.split(" = ", 1) for line in cfg.splitlines() if " = " in line)
-    if os.name != "nt" or not fields["version"].startswith("3.12."):
+    if os.name != "nt" or fields.get("version", fields.get("version_info", "")).split(".")[:2] != ["3", "12"]:
         raise RuntimeError("需要 Windows x64 版 CPython 3.12 虚拟环境。")
     base = Path(fields["home"])
     for name in ("python.exe", "python3.dll", "python312.dll", "vcruntime140.dll",

@@ -49,7 +49,7 @@ export function createCamera({brain,canStart,toast}){
     target=provider();
     if(!target)return toast('请先在设置中连接支持图片输入的对话模型。');
     if(!navigator.mediaDevices?.getUserMedia)return toast('当前环境无法使用摄像头，请检查系统权限。');
-    try{id('cameraHost').textContent=new URL(brain().base).host;}
+    try{id('cameraHost').textContent=brain().base==='codex://local'?'OpenAI · 本机 Codex（临时线程）':new URL(brain().base).host;}
     catch{return toast('无法确认图片接收方，请检查对话服务地址。');}
     id('cameraModel').textContent=brain().model;
     consent.showModal();

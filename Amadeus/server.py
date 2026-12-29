@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from core import asr, brain, consolidation, learning, performance, topics
+from core import asr, brain, codex_activity, codex_client, consolidation, learning, performance, topics
 from core.memory_worker import MemoryWorker, provider
 from core.studio import Studio, quiet
 from core.voice import Voice, VoiceError
@@ -30,7 +30,16 @@ PROJECT = ROOT.parent
 DATA = Path(os.environ.get("AMADEUS_DATA") or ROOT / "data")
 studio = Studio(DATA / "amadeus.sqlite3")
 voice = Voice(DATA)
+voice_default = voice.mode
+if not os.environ.get("AMADEUS_GSV_MODE"):
+    voice.mode = studio.get("voice_mode", voice_default)
+preload = bool(studio.get("voice_preload", False))
+preload_task = None
+preload_error = False
+desktop_engine = False
+live_grant = None
 topic_lock = asyncio.Lock()
+chat_lock = asyncio.Lock()
 calls = WeakSet()
 log = logging.getLogger("amadeus")
 CAMERA_CHANGED = "会话或对话接口已变更，本轮未发送。请核对设置后重新开启摄像头。"
@@ -70,6 +79,7 @@ def restore_permissions():
     changed = previous != provider()
     if changed:
         if previous is not None:
+            studio.put("computer_grant", None)
             studio.barrier()
         prefs.update(reflect=False, continuity=False)
     if (prefs["proactive"] and brain.configured()
@@ -82,10 +92,30 @@ def restore_permissions():
 restore_permissions()
 
 
+async def warm_speech():
+    global preload_error
+    try:
+        await voice.start()
+        if preload and not voice.render.locked():
+            # Prime the default reference and GPU graphs silently, off the UI path.
+            await voice.speak("確認です。", "neutral", style="calm")
+    except Exception as exc:
+        preload_error = True
+        log.warning("Voice preload failed: %s", type(exc).__name__)
+
+
+def ensure_preload():
+    global preload_task, preload_error
+    if preload and (preload_task is None or preload_task.done()):
+        preload_error = False
+        preload_task = asyncio.create_task(warm_speech())
+
+
 async def cleanup():
     while True:
         await asyncio.sleep(60)
-        voice.expire()
+        if not preload:
+            voice.expire()
 
 
 worker = MemoryWorker(studio)
@@ -93,14 +123,19 @@ worker = MemoryWorker(studio)
 
 @asynccontextmanager
 async def lifespan(_):
+    ensure_preload()
     timer = asyncio.create_task(cleanup())
     maintenance = asyncio.create_task(worker.run())
     try:
         yield
     finally:
+        if preload_task and not preload_task.done():
+            preload_task.cancel()
+            await asyncio.gather(preload_task, return_exceptions=True)
         timer.cancel()
         maintenance.cancel()
         await asyncio.gather(timer, maintenance, return_exceptions=True)
+        await codex_client.shutdown()
         voice.stop()
 
 
@@ -268,28 +303,96 @@ class Speech(Payload):
         return value
 
 
+class VoiceMode(Payload):
+    preload: bool | None = None
+    mode: Literal["fast", "balanced", "original"]
+
+
+class AccessChoice(Payload):
+    target: str
+    mode: Literal["off", "keyboard", "voice"]
+    remember: bool = Field(default=False, strict=True)
+    confirmed: bool = Field(default=False, strict=True)
+
+
+def computer_access():
+    if not desktop_engine or not brain.using_codex():
+        return None
+    grant = live_grant or studio.get("computer_grant")
+    if grant and grant.get("session") == studio.get("session") and grant.get("mode") in ("keyboard", "voice"):
+        return dict(mode=grant["mode"], remember=grant["remember"])
+    return dict(mode="off", remember=False)
+
+
+def clear_grant():
+    global live_grant
+    live_grant = None
+    studio.put("computer_grant", None)
+
+
 class Connection(Payload):
     base: str = Field(max_length=500)
     model: str = Field(max_length=200)
     key: str = Field(default="", max_length=3000)
     keep_key: bool = False
+    codex_history: bool | None = None
 
 
 def camera_target():
     # A browser tab can outlive a change of model or a new conversation in
     # another tab. Never deliver its picture into that different context.
-    return provider() + ":" + studio.get("session")
+    access = computer_access()
+    suffix = ":" + access["mode"] if access and access["mode"] != "off" else ""
+    return provider() + ":" + studio.get("session") + suffix
 
 
 def status():
     now = time.time()
     prefs = studio.prefs()
     return dict(brain=brain.status() | dict(base=os.getenv(keys[0], ""), provider=camera_target(), locked=external_config,
+                                           codex_history=studio.get("codex_history", True),
+                                           computer=computer_access(),
                                            has_key=bool(os.getenv(keys[2])), config_error=config_error),
                 prefs=prefs, prefs_version=studio.get("prefs_version", ""), affect=studio.affect(),
-                voice=voice.state(), initiative=studio.initiative(now),
+                voice=voice.state(), voice_mode=voice.mode, voice_preload=preload,
+                voice_warming=bool(preload and preload_task and not preload_task.done()),
+                voice_preload_error=preload and preload_error,
+                voice_device=voice.device if voice.ready else None, initiative=studio.initiative(now),
                 session=studio.get("session"), asr=asr.available(), reminders=studio.reminders(),
                 memories=studio.memory.count(), quiet=quiet(prefs, now))
+
+
+@app.put("/api/computer-access")
+async def change_access(data: AccessChoice):
+    global live_grant
+    if not desktop_engine or not brain.using_codex() or not brain.configured():
+        return JSONResponse({"detail": "仅限桌面版的本机 Codex。"}, status_code=403)
+    if data.target != camera_target():
+        raise ValueError("对话已切换或权限发生变化，请重新打开权限设置。")
+    if data.mode != "off" and not data.confirmed:
+        raise ValueError("请先确认完全访问的风险。")
+    studio.generation += 1
+    for call in list(calls):
+        await call.cancel()
+    await codex_client.shutdown()
+    clear_grant()
+    if data.mode != "off":
+        live_grant = dict(session=studio.get("session"), mode=data.mode, remember=data.remember)
+        if data.remember:
+            studio.put("computer_grant", live_grant)
+    return status()
+
+
+@app.put("/api/voice/mode")
+async def change_voice_mode(data: VoiceMode):
+    global preload
+    studio.put("voice_mode", data.mode)
+    voice.mode = data.mode
+    if data.preload is not None and data.preload != preload:
+        preload = data.preload
+        studio.put("voice_preload", preload)
+        ensure_preload()
+    return status()
 
 
 @app.get("/api/state")
@@ -331,14 +434,27 @@ async def connection(data: Connection):
         os.environ.update(dict(zip(keys, previous)))
         raise
     config_error = False
+    history_changed = (brain.using_codex() and data.codex_history is not None
+                       and data.codex_history != studio.get("codex_history", True))
+    if history_changed:
+        studio.put("codex_history", data.codex_history)
+    if brain.using_codex() and not history_changed and previous == [vals[k] for k in keys]:
+        return status()
+    clear_grant()
     studio.barrier()
     worker.reset()
+    await codex_client.shutdown()
     if previous[:2] != [data.base, data.model] or not brain.configured():
         prefs = studio.prefs() | {"reflect": False, "continuity": False}
         if brain.configured():
             prefs.update(proactive=False, background=False)
         save_preferences(prefs)
     return status()
+
+
+@app.get("/api/codex-usage")
+async def codex_usage(session: str | None = None):
+    return studio.usage(session)
 
 
 @app.get("/api/history")
@@ -387,7 +503,7 @@ async def preferences(data: Preferences):
     prefs["reflect"] = data.reflect and data.auto_memory and data.use_memory and brain.configured()
     prefs["continuity"] = data.continuity and data.use_memory and brain.configured()
     if before["continuity"] and not prefs["continuity"]:
-        studio.generation += 1
+        studio.barrier()
     if any(prefs[k] != before[k] for k in ("use_memory", "auto_memory", "reflect")):
         worker.reset()
         worker.changed(True)
@@ -462,6 +578,10 @@ async def clear():
 
 @app.delete("/api/data")
 async def erase():
+    global preload
+    preload = False
+    clear_grant()
+    voice.mode = voice_default
     studio.erase()
     worker.reset()
     worker.changed(True)
@@ -483,12 +603,15 @@ async def cancel(id: int):
 @app.post("/api/voice/start")
 async def start_voice():
     await voice.start()
-    return dict(voice=voice.state())
+    return dict(voice=voice.state(), voice_device=voice.device)
 
 
 @app.post("/api/voice")
 async def speech(data: Speech, request: Request):
+    global preload_error
     wav = await voice.speak(data.text, data.emotion, request.is_disconnected, style=data.style)
+    if wav:
+        preload_error = False
     return Response(wav, media_type="audio/wav")
 
 
@@ -499,6 +622,7 @@ class Call:
         self.rec = None
         self.rec_generation = None
         self.mic_views = False
+        self.mic_target = None
         self.waiting_view = None
         self.last_asr = None
         self.interrupted_by_speech = False
@@ -535,6 +659,8 @@ class Call:
         if view and "target" in view and view["target"] != camera_target():
             return await self.send("error", detail="会话或接口已切换，本轮未发送。请核对后重试。",
                                    stale=True, stop_camera=True, unsent=text)
+        if view and view.get("work") is True and (view.get("camera") is not None or view.get("chatOnly")):
+            return await self.send("error", detail="请先关闭摄像头再执行 /work 任务。", unsent=text)
         if view and view.get("camera") is not None and view.get("provider") != camera_target():
             return await self.send("error", detail=CAMERA_CHANGED, stop_camera=True)
         if captured is not None and captured != studio.generation:
@@ -574,9 +700,26 @@ class Call:
         recent = studio.history(prompt=True, before=data["message"]["id"])
         past = [] if recent else studio.previous_exchange(data["message"]["id"], time.time())
         notes = data["recalled"] + past + consolidation.context(studio, data["recalled"], recent)
-        self.task = asyncio.create_task(self.generate(text, recent, notes, rev, review=review, view=view))
+        access = computer_access()
+        full = bool(access and (access["mode"] == "voice" and origin == "mic" and
+                    self.mic_target == camera_target() or
+                    access["mode"] != "off" and origin == "keyboard" and view and
+                    view.get("target") == camera_target()))
+        self.task = asyncio.create_task(self.generate(
+            text, recent, notes, rev, review=review, view=view, full=full,
+            work=origin == "keyboard" and text.startswith("/work ") and bool(view and view.get("work") is True)))
 
-    async def generate(self, text, history, memories, rev, review=None, view=None):
+    async def generate(self, text, history, memories, rev, review=None, view=None, work=False, full=False):
+        # Two browser tabs must not start two threads for the same conversation.
+        guard = chat_lock if brain.using_codex() and not work else contextlib.nullcontext()
+        async with guard:
+            if rev != studio.generation:
+                return await self.send("interrupted")
+            with codex_activity.track(studio, "work" if work else "chat", self.send) as run:
+                run.full_access = full and not work
+                await self._generate(text, history, memories, rev, review, view, work)
+
+    async def _generate(self, text, history, memories, rev, review, view, work):
         def stale():
             return rev != studio.generation
 
@@ -588,18 +731,20 @@ class Call:
                 try:
                     view = await asyncio.wait_for(self.waiting_view, timeout=2)
                 except TimeoutError:
-                    # A suspended client must not stall ASR or reuse an older picture.
-                    view = None
+                    # A suspended client must not stall ASR or grant shell access.
+                    view = {"chatOnly": True}
                 finally:
                     self.waiting_view = None
             if stale():
                 return await self.send("interrupted")
             view = view or {}
             camera = view.get("camera")
+            if camera is not None or view.get("chatOnly"):
+                codex_activity.current().full_access = False
             if camera is not None and view.get("provider") != camera_target():
                 raise brain.VisionError(CAMERA_CHANGED)
             async for part in brain.reply(text, history, memories, affect, with_pairs=True,
-                                          lab=view.get("lab"), camera=camera):
+                                          lab=view.get("lab"), camera=camera, **({"work": True} if work else {})):
                 if stale():
                     return await self.send("interrupted")
                 pairs, complete = part.get("pairs", ()), part.get("complete", 0)
@@ -617,13 +762,15 @@ class Call:
             sequence.extend(tail)
             if sequence:
                 last["emotion"] = sequence[-1]["emotion"]
-            message = studio.finish(**last, cues=sequence)
+            message = studio.finish(**last, cues=sequence, detail=part.get("detail", ""))
             if review == worker.revision:
                 worker.enqueue(message)
             if memories and studio.prefs()["use_memory"]:
                 learning.reinforce(studio.memory, memories)
             await self.send("done", message=message, cues=tail)
         except brain.BrainError as exc:
+            if activity := codex_activity.current():
+                activity.failed = True
             await self.send("error", detail=str(exc), stop_camera=isinstance(exc, brain.VisionError))
         except (WebSocketDisconnect, OSError):
             return
@@ -679,6 +826,10 @@ class Call:
             await opening
 
     async def deliver_topic(self, topic, invited, background, rev, contact_rev, lab=None):
+        with codex_activity.track(studio, "invited" if invited else "proactive", self.send):
+            await self._deliver_topic(topic, invited, background, rev, contact_rev, lab)
+
+    async def _deliver_topic(self, topic, invited, background, rev, contact_rev, lab):
         origin = "invited" if invited else "proactive"
         online = brain.configured()
 
@@ -800,6 +951,7 @@ class Call:
         elif op == "mic":
             if data.get("on"):
                 try:
+                    self.mic_target = data.get("target")
                     self.mic_views = data.get("with_view") is True
                     self.rec_generation = studio.generation
                     self.rec = await asyncio.to_thread(asr.Recognizer)

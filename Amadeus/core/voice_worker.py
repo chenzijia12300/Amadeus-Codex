@@ -29,6 +29,32 @@ def offline(event, args):
         raise OSError("Offline voice worker")
 
 
+def japanese_runtime(base, settings):
+    """Adapt the installed v5dev engine without patching shared upstream files."""
+    class JapaneseTTS(base):
+        quick = False
+        cleanup_counter = 0
+
+        def init_bert_weights(self, base_path):
+            # In ja mode upstream only emits ja/en segments, both of which
+            # use zero features. The Chinese-only encoder is never queried.
+            if settings.get("text_lang") != "ja" or settings.get("prompt_lang") != "ja":
+                super().init_bert_weights(base_path)
+
+        def empty_cache(self):
+            # Each upstream run collects every Python object and drops the
+            # CUDA allocator's buffers. Reuse them for nearby short replies.
+            # Still release immediately during error recovery and model loads.
+            if self.quick and sys.exc_info()[0] is None:
+                self.cleanup_counter += 1
+                if self.cleanup_counter < 12:
+                    return
+            self.cleanup_counter = 0
+            super().empty_cache()
+
+    return JapaneseTTS
+
+
 class Synthesizer:
     """Keep one acoustic decoder on the device and switch only the semantic model."""
     def __init__(self, engine, profiles):
@@ -37,6 +63,7 @@ class Synthesizer:
         self.current = "base"
         self.weights = {"base": Path(engine.configs.t2s_weights_path)}
         self.refs = set()
+        self.accelerated = str(engine.configs.device).startswith("cuda")
 
     def switch(self, name):
         if self.current == name:
@@ -51,7 +78,7 @@ class Synthesizer:
         self.engine.prompt_cache["prompt_text"] = None
         self.current = name
 
-    def render(self, text, style):
+    def render(self, text, style, mode="fast"):
         import io
         import wave
         import numpy as np
@@ -65,7 +92,7 @@ class Synthesizer:
             except (OSError, ValueError):
                 if style == p.DEFAULT:
                     raise
-                return self.render(text, p.DEFAULT)
+                return self.render(text, p.DEFAULT, mode)
         try:
             self.switch(model)
         except Exception:
@@ -76,7 +103,21 @@ class Synthesizer:
             self.current = None
             self.switch(model)
         # Exhaust the generator. GPT-SoVITS may yield silence before raising an error.
-        [(rate, audio)] = list(self.engine.run(args))
+        if self.accelerated and mode != "original":
+            try:
+                self.engine.quick = mode == "fast" and len(text) <= 120
+                steps = 8 if mode == "fast" else 16
+                [(rate, audio)] = list(self.engine.run(dict(
+                    args, use_cuda_graph=True, sample_steps=steps, cache_dit="auto")))
+            except (RuntimeError, ImportError):
+                # Older GPUs or runtimes may not support graph capture.
+                # Retry once with the original preset, retaining this line's seed.
+                self.accelerated = self.engine.quick = False
+                [(rate, audio)] = list(self.engine.run(args))
+            finally:
+                self.engine.quick = False
+        else:
+            [(rate, audio)] = list(self.engine.run(args))
         if (rate != 48000 or audio.ndim != 1 or audio.dtype != np.int16 or
                 audio.size < rate // 10 or not np.any(audio)):
             raise ValueError("Invalid v5dev output")
@@ -110,7 +151,7 @@ def main():
     cfg["custom"].update(device=device, is_half=device == "cuda")
     config_file.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     print(f"RE:BOOT backend: {device}, torch {torch.__version__}", file=sys.stderr, flush=True)
-    engine = TTS(TTS_Config(str(config_file)))
+    engine = japanese_runtime(TTS, index["settings"])(TTS_Config(str(config_file)))
     phones, _, _ = engine.text_preprocessor.get_phones_and_bert("日本語の確認です。", "ja", "v5dev")
     if not phones:
         raise RuntimeError("Japanese text frontend returned no phonemes")
@@ -134,6 +175,9 @@ def main():
         if not isinstance(payload, dict) or set(payload) != {"text", "style"}:
             return Response(status_code=400)
         text, style = payload["text"], payload["style"]
+        mode = request.headers.get("x-amadeus-mode", "fast")
+        if mode not in {"fast", "balanced", "original"}:
+            return Response(status_code=400)
         if (not isinstance(style, str) or style not in index["profiles"] or
                 not isinstance(text, str) or not text.strip() or len(text) > 360):
             return Response(status_code=400)
@@ -142,7 +186,7 @@ def main():
             if await request.is_disconnected():
                 return Response(status_code=499)
             try:
-                wav, style, name = await asyncio.to_thread(synth.render, text, style)
+                wav, style, name = await asyncio.to_thread(synth.render, text, style, mode)
             except Exception as error:
                 print("Speech failed:", type(error).__name__, file=sys.stderr, flush=True)
                 return Response(status_code=500)

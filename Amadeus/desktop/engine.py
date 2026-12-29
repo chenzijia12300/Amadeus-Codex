@@ -126,6 +126,9 @@ class Engine:
 
 
 async def run():
+    # Only this stdio engine serves the trusted WebView2 document.
+    # The development web server must never be able to grant full access.
+    server.desktop_engine = True
     # On Windows a blocking CRT read on redirected stdin can stall a native
     # library's first import. Import the optional DLLs before starting that read.
     # No model weights or audio devices are opened until the user enables mic.

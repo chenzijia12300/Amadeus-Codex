@@ -1,4 +1,6 @@
-# 从源码运行 Amadeus 1.0.1
+# 构建 Amadeus × Codex
+
+本改版使用上游 Amadeus v1.0.1 的资源清单。下文恢复资源时使用获准取得的上游原版 EXE。要运行本仓库的改动，请使用本仓库源码重新构建，并按 [Codex 接入说明](CODEX.md) 配置模型。
 
 以下命令面向 Windows x64 PowerShell，起始目录是含 `README.md` 和 `tools` 的仓库根目录。源码与大体积资源分开存放。需要获准使用的 1.0.1 桌面包以及独立取得的 Cubism Core。若没有相应授权或下载尚未开放，可以先阅读代码。
 
@@ -23,7 +25,7 @@ py -3.12 tools\restore_assets.py $exe
 
 这些目录名是 1.0.1 代码引用的资源路径。请保持原名。上述资源均已排除在 Git 提交范围外。
 
-从 [Live2D Cubism SDK for Web](https://www.live2d.com/zh-CHS/sdk/download/web/) 获取获准使用的兼容文件，保留其声明，放到 `交付/preview/live2dcubismcore.min.js`。恢复脚本不会提取或安装 Core。需要测试日语合成时，按 [运行说明](README.md) 配置 GPT-SoVITS，可用 `AMADEUS_GSV_HOME` 指向安装目录。
+从 [Live2D Cubism SDK for Web](https://www.live2d.com/zh-CHS/sdk/download/web/) 获取获准使用的兼容文件，保留其声明，放到 `交付/preview/live2dcubismcore.min.js`。恢复脚本不会提取或安装 Core。需要测试日语合成时，按 [上游运行说明](README.upstream.md) 配置 GPT-SoVITS，可用 `AMADEUS_GSV_HOME` 指向安装目录。
 
 ### 可选的 Blender 工程
 
@@ -38,7 +40,7 @@ $python = '.\.venv\Scripts\python.exe'
 & $python -m pip install -r requirements.lock
 & $python -X utf8 scripts\setup_asr.py
 & $python -X utf8 -m unittest discover -s tests
-node --experimental-default-type=module --test tests/performance.mjs tests/camera.mjs tests/lab.mjs tests/desktop_recovery.mjs tests/transport.mjs
+node --experimental-default-type=module --test tests/captions.mjs tests/performance.mjs tests/camera.mjs tests/lab.mjs tests/desktop_recovery.mjs tests/transport.mjs
 ```
 
 `requirements.lock` 记录了本版本的依赖。安装需访问依赖源。`setup_asr.py` 会核验本地识别模型，并从上游下载缺少的文件，包括桌面包未内置的测试录音 `test_wavs/0.wav`。如果需要重新取得向量检索资源，可运行 `& $python -X utf8 desktop\embedding_assets.py`。全量测试依赖本地资源，缺少资源时可能失败或跳过。测试时请使用虚构信息和隔离的数据目录。
@@ -53,6 +55,10 @@ node --experimental-default-type=module --test tests/performance.mjs tests/camer
 & $python -X utf8 desktop\build.py
 ```
 
-网页模式默认监听 `127.0.0.1:18790`，使用 `Amadeus/api.json` 和 `Amadeus/data/`。桌面版的配置和用户数据在 `%LOCALAPPDATA%\Amadeus`。也可在启动前设置 `AMADEUS_API_BASE`、`AMADEUS_MODEL` 和 `AMADEUS_API_KEY`，有非空环境配置时程序优先使用它们。不要把密钥写进源码或提交到版本库。
+网页模式默认监听 `127.0.0.1:18790`，使用 `Amadeus/api.json` 和 `Amadeus/data/`。桌面版的配置和用户数据在 `%LOCALAPPDATA%\Amadeus`。也可在启动前设置 `AMADEUS_API_BASE`、`AMADEUS_MODEL` 和 `AMADEUS_API_KEY`，有非空环境配置时程序优先使用它们。不要把密钥写进源码或提交到版本库。网页模式无法开启完全访问。
 
 桌面构建还依赖 .NET Framework 的 64 位 C# 编译器和 WebView2。构建脚本会验证资源并按需下载固定版本的 WebView2 SDK。默认输出为 `Amadeus/desktop/build/Amadeus.exe`。本地重建可能因 Python 发行版、SDK 和编译环境不同产生不同哈希。[源码许可](LICENSE)与[素材授权](ASSETS.md)分别适用。再分发前请核对各项权利。
+
+## 可选的便携版
+
+在仓库根目录使用自行构建的 EXE，旁边新建空文件 `portable.local` 即可启用。配置和对话数据在 `Amadeus/` 下，运行时和 WebView2 缓存在 `work/desktop/` 下。不要让桌面版和网页预览同时写入同一份数据。日语推理环境可放在 EXE 旁的 `GPT-SoVITS/`。

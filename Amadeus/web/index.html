@@ -48,6 +48,7 @@
     <div class="row chatline">
       <button id="history"><span data-icon="clock"></span>会话记录</button>
       <button id="startTopic" title="让红莉栖按当前选题方式开场一次，不改变自动联系设置" disabled><span data-icon="topic"></span>她来开场</button>
+      <button id="usageOpen" hidden aria-haspopup="dialog" title="查看当前会话的 Codex 任务和 token 用量">用量</button>
       <button id="resume" hidden>继续这段对话</button>
       <button id="new"><span data-icon="plus"></span>新对话</button>
     </div>
@@ -63,6 +64,17 @@
       <div id="thread" role="log" aria-live="polite" aria-label="对话内容"></div>
     </section>
     <section class="compose">
+      <div id="runState" hidden>
+        <i aria-hidden="true"></i><strong role="status" id="runStage"></strong>
+        <span id="runTime"></span><button id="runStop" type="button">停止</button>
+        <small id="runMeta"></small>
+      </div>
+      <div id="accessStrip" hidden>
+        <button type="button" id="accessOpen" aria-haspopup="dialog" title="更改当前对话的电脑访问权限">
+          <span class="access-dot"></span><span id="accessName">仅聊天</span><span aria-hidden="true">⌄</span>
+        </button>
+        <small id="accessScope"></small>
+      </div>
       <div id="interim" hidden></div>
       <div id="offline" hidden><div><strong>对话模型尚未连接</strong><span>接入后可以聊 Lab。使用摄像头需支持图片输入。</span></div><button id="configure">连接 API</button></div>
       <form id="composer"><textarea id="draft" aria-label="输入消息" maxlength="4000" rows="1" placeholder="和红莉栖说点什么…"></textarea><button id="send" type="submit" aria-label="发送" data-icon="send" disabled></button></form>
@@ -132,25 +144,47 @@
     <p class="hint" id="styleStatus" role="status">下次回复时生效。临时要求和当下心情优先。</p>
     <h2>对话模型</h2>
     <p class="hint danger" id="configError" role="alert" hidden>未能读取 api.json，已离线启动。原文件仍在，重新保存接口会覆盖它。</p>
-    <p class="hint">兼容 Chat Completions。接入后，发送的文字、近期对话、情绪状态和相关记忆将交给所填服务。麦克风音频仅在本机处理。开启摄像头后，每次发言会附一张画面，请选择支持图片输入的模型。</p>
+    <p class="hint">可选择本机 Codex 或兼容 Chat Completions 的服务。接入后，发送的文字、近期对话、情绪状态和相关记忆将交给所填服务。麦克风音频仅在本机转写，识别文字将发给模型。开启摄像头后，每次发言会附一张画面，请选择支持图片输入的模型。</p>
     <form id="api">
+      <label>对话引擎<select name="backend">
+        <option value="http">Chat Completions API</option>
+        <option value="codex">本机 Codex · GPT-6.3 Astra</option>
+      </select></label>
+      <p class="hint" id="codexNote" hidden>使用当前电脑的 ChatGPT 登录和额度，推理强度 High。普通聊天可联网查询。桌面版可在「电脑访问」授权本机操作。键入 /work 加空格和任务，经确认后仅在 Tasks 工作区执行。切换到 Codex 并保存会清除原 API 密钥。</p>
+      <div id="codexHistory" hidden>
+        <label class="switch">在本机 Codex 里保留对话与任务<input type="checkbox" name="codex_history"></label>
+        <p class="hint">开启后，每个对话在仅聊天和完全访问下分别使用独立的 Codex 线程，重启可续聊。/work 任务单独保存。附图、主动开场和后台整理使用临时线程。修改或删除记忆后将重新建线程，已保存在 Codex 的历史副本仍会保留。</p>
+      </div>
+      <div id="httpFields">
       <label>API 基址<input name="base" type="url" autocomplete="off" placeholder="https://…/v1"></label>
       <label>模型名称<input name="model" placeholder="服务商提供的模型 ID" autocomplete="off"></label>
       <label>API 密钥<input name="key" type="password" autocomplete="off" placeholder="本地服务可留空"></label>
       <label class="switch" id="keep" hidden>保留已保存的密钥<input name="keep" type="checkbox"></label>
+      </div>
       <p class="hint" id="apiNote">配置仅保存到本机 api.json，密钥为明文。保存时不会发送请求。</p>
       <div class="row">
         <button class="accent" id="saveApi">保存接口</button>
         <button id="testApi" type="button" aria-describedby="testHint">测试连接</button>
         <button id="detach" type="button">清除配置</button>
       </div>
-      <p class="hint" id="testHint">测试只查询模型列表，不保存配置，也不发送聊天内容。</p>
+      <p class="hint" id="testHint">测试仅检查连接、登录状态和模型列表，不保存配置，也不发送聊天内容。</p>
       <p class="hint" id="apiResult" role="status" hidden></p>
     </form>
+    <section id="computerSetting" hidden>
+      <div class="row"><h2>电脑访问</h2><button type="button" id="accessSettings" aria-haspopup="dialog">仅聊天</button></div>
+      <p class="hint">仅桌面版可用。授权后可直接提问，例如「看看 localhost:3000 运行的是什么项目」。开启摄像头附图时仍用临时聊天，不执行命令。</p>
+    </section>
     <h2>语音与字幕</h2>
     <div class="line"><span>中文识别</span><small id="asr"></small></div>
     <div class="line"><span>日语合成</span><small id="tts"></small></div>
-    <p class="hint">开启语音后，先按每句情绪合成整条回复，再连续播放。点消息旁的「重播」可重新听这一条，不会再次提问。</p>
+    <label for="voiceMode">合成速度与音质</label>
+    <select id="voiceMode">
+      <option value="fast">快速 · 8 步（推荐）</option>
+      <option value="balanced">均衡 · 16 步</option>
+      <option value="original">原始 · 32 步</option>
+    </select>
+    <label class="switch">启动时预热并保留语音模型<input type="checkbox" id="voicePreload"></label>
+    <p class="hint">预热不播放声音，保持就绪会占用显存。关闭后空闲约 10 分钟释放。点通话页喇叭启用朗读，第一句合成后即可播放，后续句子同时准备。重播不会重新提问。</p>
     <label class="switch">同时显示日语原文<input type="checkbox" id="showJa"></label>
     <button id="audition">试听 RE:BOOT 日语样音</button>
     <h2>记忆与隐私</h2>
@@ -185,6 +219,27 @@
     <button id="cameraCancel" autofocus>取消</button>
     <button id="cameraStart" class="accent">开启并随消息附图</button>
   </div>
+</dialog>
+<dialog id="accessDialog" aria-labelledby="accessTitle">
+  <form id="accessForm">
+    <div class="row"><h1 id="accessTitle">电脑访问</h1><button id="accessClose" type="button" aria-label="关闭" data-icon="close"></button></div>
+    <p class="hint">选择本次对话可使用的权限。切换权限时会停止当前回答和麦克风。</p>
+    <label class="access-item"><input name="level" type="radio" value="off" checked><span><strong>仅聊天</strong><small>可联网查询。只有明确确认的 /work 任务可执行命令并写入 Tasks。</small></span></label>
+    <label class="access-item"><input name="level" type="radio" value="keyboard"><span><strong>完全访问 · 仅键盘</strong><small>直接输入请求即可操作本机。语音输入仍为普通聊天。</small></span></label>
+    <label class="access-item"><input name="level" type="radio" value="voice"><span><strong>完全访问 · 键盘和语音</strong><small>环境声或识别错误也可能触发命令。仅在可信环境中使用。</small></span></label>
+    <div id="accessRisk" hidden>
+      <p>允许 Codex 以当前 Windows 用户的权限读写文件、运行程序及访问本机和外部网络。命令不逐条确认，工具取得的内容可能发送给模型，可能造成数据泄露或文件丢失。</p>
+      <label class="switch">重启后仍为这段对话保留授权<input type="checkbox" id="accessRemember"></label>
+    </div>
+    <div class="row"><button id="accessCancel" type="button">取消</button><button class="accent" id="accessApply" type="submit">应用</button></div>
+  </form>
+</dialog>
+<dialog id="usageDialog" aria-labelledby="usageTitle">
+  <div class="row"><h1 id="usageTitle">Codex 用量</h1><button id="usageClose" aria-label="关闭" data-icon="close"></button></div>
+  <div id="usageTotals"></div>
+  <p class="hint">合计包含本会话的后台请求，仅统计已返回的用量。命中率按输入 token 加权，缓存计入输入，推理计入输出。上下文按最近一次普通聊天的最后一次模型调用估算。这里不显示账号余额或费用。</p>
+  <div class="row"><h2>最近 30 次请求</h2><button id="usageRefresh">刷新</button></div>
+  <div id="usageList"></div>
 </dialog>
 <div id="toast" role="status" hidden></div>
 </body>

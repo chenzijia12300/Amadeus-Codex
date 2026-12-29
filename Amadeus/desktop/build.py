@@ -194,7 +194,9 @@ def pack(python=PRIV):
                     "Amadeus/core/performance.py", "Amadeus/core/affect.py", "Amadeus/core/topics.py",
                     "Amadeus/core/studio.py", "Display/web/avatar.js",
                     "Amadeus/core/vision.py", "Amadeus/core/lab.py", "Display/web/camera.js",
-                    "Display/web/app.js", "Display/web/audio.js", "Display/web/transport.js", "Display/web/transitions.js",
+                    "Display/web/app.js", "Display/web/audio.js", "Display/web/captions.js",
+                    "Amadeus/core/codex_client.py", "Amadeus/core/codex_activity.py",
+                    "Display/web/transport.js", "Display/web/transitions.js",
                     "Amadeus/models/embedding/llama.dll", "Display/web/bridge.js","Display/web/lab/scene.js",
                     "Display/web/lab/assets/details.glb","Display/assets/standing/Standing.moc3"]
         expected.extend("Amadeus/models/asr/" + relative for relative in asr.FILES)

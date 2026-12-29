@@ -6,7 +6,7 @@ import logging
 import os
 import time
 
-from . import brain, consolidation, learning, reflection, semantic
+from . import brain, codex_activity, consolidation, learning, reflection, semantic
 from .memory import _SECRET
 
 log = logging.getLogger("amadeus")
@@ -147,7 +147,8 @@ class MemoryWorker:
             known = await asyncio.to_thread(self._known, batch)
             if not current():
                 return
-            result = await reflection.analyze(batch, known)
+            with codex_activity.track(self.studio, "memory", session=batch[0]["session"]):
+                result = await reflection.analyze(batch, known)
             if not current():
                 return
             if learning.commit(self.memory, batch, known, result):

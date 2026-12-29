@@ -25,7 +25,7 @@ globalThis.AudioContext=class {
   async decodeAudioData(id) { return buffer(1000*id); }
   createBuffer(_,length){return buffer(length);}
   createBufferSource() {return {connect(){},disconnect(){},stop(){this.stopped=true;},
-    start(){started.push(this.buffer.duration);sources.push(this);}};}
+    start(when){this.when=when;started.push(this.buffer.duration);sources.push(this);}};}
 };
 const audio=await import('../web/audio.js');
 const ui={state(){},level(){},error(e){errors.push(e);},line(cue){if(cue){lines.push(cue.face);times.push(cue.seconds);}}};
@@ -34,36 +34,95 @@ const b={zh:'没事就好。',ja:'無事でよかった。',style:'soft',face:'s
 audio.unlock();
 test.beforeEach(()=>{audio.cut();clock.currentTime=0;for(const list of [requests,started,sources,lines,errors,times])list.length=0;});
 test.afterEach(()=>audio.cut());
-test('prepares during streaming but does not play before done and every decode',async()=>{
-  audio.enqueue([a],true,ui,{final:false});
+test('live reply schedules the first line before done and caches a single track for replay',async()=>{
+  const cues=[], sync={...ui,line(cue){if(cue)cues.push(cue);ui.line(cue);}};
+  audio.enqueue([a],true,sync,{final:false});
   await tick();requests[0].complete(1);await tick();
-  assert.deepEqual([started,lines],[[],[]]);
-  audio.enqueue([b],true,ui,{id:90});
+  assert.deepEqual([started,lines],[[1],['angry']]);
+  assert.equal(audio.playing(),true);
+  assert.equal(cues[0].elapsedSeconds(),0);
+  clock.currentTime=.3;
+  assert.equal(cues[0].elapsedSeconds(),.3);
+  audio.enqueue([b],true,sync,{id:90});
   await tick();
   assert.deepEqual(requests.map(r=>r.payload),[{text:a.ja,style:'angry'},{text:b.ja,style:'soft'}]);
-  assert.deepEqual([started,lines],[[],[]]);
+  assert.deepEqual([started,lines],[[1],['angry']]);
   requests[1].complete(2);await tick();
-  assert.deepEqual([started,lines],[[3],['angry']]);
+  assert.deepEqual([started,lines],[[1,2],['angry']]);
+  assert.equal(sources[1].when,1);
   clock.currentTime=.99;draw();assert.deepEqual(lines,['angry']);
   clock.currentTime=1.01;draw();assert.deepEqual(lines,['angry','soft']);
+  assert.ok(Math.abs(cues[1].elapsedSeconds()-.01)<.00001);
   assert.deepEqual(times,[1,2]);
   sources[0].onended();await tick();
+  assert.ok(audio.playing());
+  sources[1].onended();await tick();
   assert.ok(!audio.busy()&&!audio.presenting());
   await audio.replay(90,()=>assert.fail('cache miss'),ui);await tick();
-  assert.equal(sources[0].buffer,sources[1].buffer);
-  assert.deepEqual(started,[3,3]);
+  assert.deepEqual(started,[1,2,3]);
   assert.equal(requests.length,2);
   assert.equal(audio.replayId(),90);
-  sources[1].onended();await tick();
+  clock.currentTime=2.02;draw();
+  assert.deepEqual(lines,['angry','soft','angry','soft']);
+  sources[2].onended();await tick();
   assert.equal(audio.replayId(),null);
 });
-test('out of order decodes wait for the final event, even when it has no tail',async()=>{
+test('out of order decodes schedule in order before the last empty frame',async()=>{
   audio.enqueue([a,b],true,ui,{final:false});
   await tick();
-  requests[1].complete(2);requests[0].complete(1);await tick();
-  assert.deepEqual(started,[]);
+  requests[1].complete(2);await tick();assert.deepEqual(started,[]);
+  requests[0].complete(1);await tick();
+  assert.deepEqual(started,[1,2]);
   audio.enqueue([],true,ui,{id:91});await tick();
-  assert.deepEqual([started,lines],[[3],['angry']]);
+  assert.deepEqual([started,lines],[[1,2],['angry']]);
+});
+test('a late tail and done event never restart already played audio',async()=>{
+  audio.enqueue([a],true,ui,{final:false});
+  requests[0].complete(1);await tick();
+  clock.currentTime=1; sources[0].onended();await tick();
+  assert.ok(audio.busy()&&!audio.playing());
+  audio.enqueue([b],true,ui,{final:false});
+  clock.currentTime=1.4;requests[1].complete(2);await tick();
+  assert.equal(sources[1].when,1.4);
+  assert.deepEqual(lines,['angry','soft']);
+  sources[1].onended();await tick();
+  assert.ok(audio.busy());
+  audio.enqueue([],true,ui,{id:95});await tick();
+  assert.deepEqual(started,[1,2]);assert.ok(!audio.busy());
+  await audio.replay(95,()=>assert.fail('cache miss'),ui);await tick();
+  assert.deepEqual(started,[1,2,3]);
+});
+test('mid-stream synthesis failure only captions the unplayed lines',async()=>{
+  audio.enqueue([a,b],true,ui);
+  requests[0].complete(1);await tick();
+  requests[1].fail();await tick();
+  assert.deepEqual(lines,['angry']);assert.ok(audio.playing());
+  sources[0].onended();await tick();
+  assert.deepEqual(errors,['offline']);
+  assert.deepEqual(lines,['angry','soft']);
+  assert.ok(audio.presenting()&&!audio.playing());
+});
+test('interrupt cancels both the live WebAudio node and its scheduled successor',async()=>{
+  audio.enqueue([a,b],true,ui,{final:false});
+  requests[0].complete(1);requests[1].complete(2);await tick();
+  audio.cut();
+  assert.ok(sources[0].stopped&&sources[1].stopped);
+  clock.currentTime=2;draw();sources[0].onended();sources[1].onended();await tick();
+  assert.deepEqual(lines,['angry']);assert.equal(audio.busy(),false);
+});
+test('split long sentences at a natural pause and retain the full text and style',async()=>{
+  const zh='我也想看看，不过我没有看到你电脑上的服务，请你先把页面截图发给我。';
+  const ja='私も見てみたいんですが、今の通話ではパソコンで動いているサービスに接続できないので、先にスクリーンショットを送ってください。';
+  const parts=[];
+  audio.enqueue([{...b,zh,ja}],true,{...ui,line(c){if(c)parts.push(c);}});
+  await tick();
+  assert.equal(requests.length,2);
+  assert.match(requests[0].payload.text,/[、，；]$/u);
+  assert.equal(requests.map(x=>x.payload.text).join(''),ja);
+  requests[0].complete(1);requests[1].complete(1);await tick();
+  clock.currentTime=1.1;draw();
+  assert.equal(parts.map(x=>x.zh).join(''),zh);
+  assert.deepEqual(parts.map(x=>x.style),['soft','soft']);
 });
 test('join shortens padding at internal joins only and preserves the spoken samples',()=>{
   const one=buffer(1000),two=buffer(1000);
@@ -102,10 +161,10 @@ test('switching voice off preserves unplayed captions without restarting spoken 
   audio.enqueue([a,b],true,ui);await tick();
   requests[0].complete(1);requests[1].complete(2);await tick();
   audio.mute();await tick();
-  assert.deepEqual(started,[3]);assert.deepEqual(lines,['angry','soft']);
+  assert.deepEqual(started,[1,2]);assert.deepEqual(lines,['angry','soft']);
   assert.ok(!audio.playing() && audio.presenting());
 });
-test('failed synthesis keeps the whole turn silent and never plays partial audio',async()=>{
+test('failure before first playback keeps the entire turn captioned',async()=>{
   audio.enqueue([a,b],true,ui);await tick();requests[0].complete(1);requests[1].fail();await tick();
   assert.equal(errors.length,1);
   assert.deepEqual(lines,['angry']);

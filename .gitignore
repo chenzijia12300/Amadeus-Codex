@@ -67,3 +67,8 @@ live2dcubismcore*.js
 *.rar
 /dist/
 /release/
+
+# 便携版的本机缓存、对话工作目录和本机安装笔记
+/work/
+/Tasks/
+/Codex使用说明.md

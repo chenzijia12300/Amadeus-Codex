@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .memory import Memory, erase_request
-from . import topics
+from . import codex_activity, topics
 from .events import follow_time
 from .reminders import parse_reminder
 from .voice_style import MOODS
@@ -42,6 +42,16 @@ class Studio:
                 CREATE INDEX IF NOT EXISTS by_session ON messages(session,id);
                 CREATE INDEX IF NOT EXISTS proactive_times ON messages(created_at) WHERE origin='proactive';
                 CREATE INDEX IF NOT EXISTS openings ON messages(session,id) WHERE origin IN ('invited','proactive');
+                CREATE TABLE IF NOT EXISTS codex_threads (
+                    session TEXT PRIMARY KEY, binding TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS codex_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
+                    message_id INTEGER UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+                    info TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS by_codex_session ON codex_runs(session,id);
+                CREATE TABLE IF NOT EXISTS message_details (
+                    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+                    detail TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS message_playback (
                     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
                     cues TEXT NOT NULL);
@@ -61,6 +71,7 @@ class Studio:
                 self.put("session", uuid.uuid4().hex, db)
             db.execute("DELETE FROM app_state WHERE k IN ('recent_topics','last_was_memory')")
         self.generation = 0
+        self.codex_epoch = 0
         self.contact_revision = 0
 
     def db(self):
@@ -95,12 +106,24 @@ class Studio:
         prefs = self.prefs()
         return self.affect() | {key: prefs[key] for key in STYLE_DEFAULTS}
 
+    def codex_thread(self, session):
+        with self.db() as db:
+            row = db.execute("SELECT binding FROM codex_threads WHERE session=?", (session,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def forget_threads(self, db):
+        # A remembered fact can have been used in several sessions. Never
+        # resume any pre-barrier context, including an in-memory private one.
+        self.codex_epoch += 1
+        db.execute("DELETE FROM codex_threads")
+
     def barrier(self):
         # Old source messages and old assistant restatements can remain visible
         # in the transcript, but neither can re-enter a prompt after forgetting.
         self.generation += 1
         with self.db() as db:
             db.execute("DELETE FROM analysis_queue")
+            self.forget_threads(db)
             self.put("cutoff", db.execute("SELECT coalesce(max(id),0) FROM messages").fetchone()[0], db)
 
     def new_session(self, *, resume=None, expected=None):
@@ -128,10 +151,12 @@ class Studio:
         with self.db() as db:
             # Keep the non-secret endpoint fingerprint so a later switch via
             # the environment still fences off all post-reset messages.
+            self.forget_threads(db)
+            db.execute("DELETE FROM codex_runs")
             db.execute("DELETE FROM messages")
             db.execute("DELETE FROM followups")
             db.execute("DELETE FROM reminders")
-            db.execute("DELETE FROM app_state WHERE k<>'context_provider'")
+            db.execute("DELETE FROM app_state WHERE k NOT IN ('context_provider','codex_history')")
             self.put("session", uuid.uuid4().hex, db)
             self.put("prefs", prefs, db)
             self.put("prefs_version", uuid.uuid4().hex, db)
@@ -141,12 +166,53 @@ class Studio:
             current = self.get("session", db=db)
             cutoff = self.get("cutoff", 0, db) if prompt else 0
             rows = db.execute("""
-                SELECT * FROM messages WHERE session=? AND id>? AND id<?
+                SELECT messages.*, detail, codex_runs.info AS activity FROM messages
+                LEFT JOIN message_details ON message_details.message_id=messages.id
+                LEFT JOIN codex_runs ON codex_runs.message_id=messages.id
+                WHERE messages.session=? AND messages.id>? AND messages.id<?
                 AND (?=0 OR (role IN ('user','assistant') AND created_at>=?))
-                ORDER BY id DESC LIMIT ?""",
+                ORDER BY messages.id DESC LIMIT ?""",
                 (current if prompt else (session or current), cutoff, before or 2**62, int(prompt),
                  time.time() - 86400, 16 if prompt else 100)).fetchall()
-        return [dict(r) for r in rows[::-1]]
+        history = []
+        for r in reversed(rows):
+            item = dict(r)
+            encoded = item.pop("activity")
+            if encoded and not prompt:
+                item["activity"] = json.loads(encoded)
+            if not item["detail"]:
+                item.pop("detail")
+            history.append(item)
+        return history
+
+    def record_run(self, info, session, message_id=None, db=None):
+        if db is None:
+            with self.db() as conn:
+                return self.record_run(info, session, message_id, conn)
+        db.execute("INSERT INTO codex_runs(session,message_id,info) VALUES (?,?,?)",
+                   (session, message_id, json.dumps(info, ensure_ascii=False)))
+
+    def usage(self, session=None):
+        with self.db() as db:
+            current = session or self.get("session", db=db)
+            summary = db.execute("""
+                SELECT count(*) AS requests,
+                count(json_extract(info,'$.usage.totalTokens')) AS reported,
+                sum(json_extract(info,'$.usage.totalTokens')) AS total,
+                sum(json_extract(info,'$.usage.inputTokens')) AS input,
+                sum(json_extract(info,'$.usage.cachedInputTokens')) AS cached,
+                sum(CASE WHEN json_extract(info,'$.usage.cachedInputTokens') IS NOT NULL
+                         THEN json_extract(info,'$.usage.inputTokens') END) AS measured,
+                sum(json_extract(info,'$.usage.outputTokens')) AS output
+                FROM codex_runs WHERE session=?""", (current,)).fetchone()
+            recent = db.execute("""SELECT info FROM codex_runs
+                WHERE session=? ORDER BY id DESC LIMIT 30""", (current,)).fetchall()
+            context = db.execute("""SELECT json_extract(info,'$.context') FROM codex_runs
+                WHERE session=? AND json_extract(info,'$.kind')='chat'
+                AND json_extract(info,'$.mode') IS NOT NULL
+                ORDER BY id DESC LIMIT 1""", (current,)).fetchone()
+        return dict(summary) | {"recent": [json.loads(r[0]) for r in recent],
+                                "context": json.loads(context[0]) if context and context[0] else None}
 
     def previous_exchange(self, before, now):
         """Optional first reply after a long gap. Never store another copy of the chat."""
@@ -257,7 +323,7 @@ class Studio:
         recalled = changes["saved"][:6] + [x for x in recalled if x["id"] not in saved_ids]
         return recalled[:6]
 
-    def finish(self, zh, ja, emotion, origin="chat", *, cues=None, topic=None, now=None):
+    def finish(self, zh, ja, emotion, origin="chat", *, cues=None, topic=None, now=None, detail=""):
         if emotion not in MOODS:
             emotion = "neutral"
         strength = cues[-1]["strength"] if cues else .55
@@ -265,12 +331,28 @@ class Studio:
         with self.db() as db:
             self.put("affect", state, db)
             message = self.log("assistant", zh, ja, emotion, origin, db=db, now=now)
+            activity = codex_activity.result()
+            if activity:
+                self.record_run(activity, message["session"], message["id"], db)
+                message["activity"] = activity
+                # Advance the history cursor only with a committed assistant message.
+                run = codex_activity.current()
+                if run.binding and run.revision == self.generation and run.session == message["session"]:
+                    run.binding["through"] = message["id"]
+                    if run.persist:
+                        db.execute("INSERT OR REPLACE INTO codex_threads VALUES (?,?)",
+                                   (run.binding_key, json.dumps(run.binding)))
+            if detail:
+                db.execute("INSERT INTO message_details VALUES (?,?)", (message["id"], detail))
+                message["detail"] = detail
             if cues:
                 db.execute("INSERT INTO message_playback VALUES (?,?)",
                            (message["id"], json.dumps(cues, ensure_ascii=False, separators=(",", ":"))))
             if topic:
                 # Commit the message, playback and deduplication state together.
                 self.mark_topic(topic.get("id"), message["created_at"], db=db)
+        if activity:
+            codex_activity.current().recorded = True
         return message
 
     def playback(self, message_id):

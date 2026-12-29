@@ -222,8 +222,9 @@ internal sealed class EngineProcess : IDisposable {
         info.WorkingDirectory = home;
         info.RedirectStandardInput = info.RedirectStandardOutput = info.RedirectStandardError = true;
         info.StandardOutputEncoding = info.StandardErrorEncoding = Program.Utf8;
-        info.EnvironmentVariables["AMADEUS_DATA"] = Path.Combine(Program.Root,"data");
-        info.EnvironmentVariables["AMADEUS_API_FILE"] = Path.Combine(Program.Root,"api.json");
+        Directory.CreateDirectory(Program.Profile);
+        info.EnvironmentVariables["AMADEUS_DATA"] = Path.Combine(Program.Profile,"data");
+        info.EnvironmentVariables["AMADEUS_API_FILE"] = Path.Combine(Program.Profile,"api.json");
         info.EnvironmentVariables["AMADEUS_EXE_DIR"] = Program.ExeDir;
         if (Program.Testing) {
             foreach (var name in new [] {"AMADEUS_API_BASE","AMADEUS_MODEL","AMADEUS_API_KEY"})

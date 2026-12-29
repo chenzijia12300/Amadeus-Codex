@@ -49,9 +49,12 @@ class VoiceError(Exception):
 class Voice:
     def __init__(self, data: Path):
         self.home = _runtime_home()
+        requested = os.environ.get("AMADEUS_GSV_MODE", "fast")
+        self.mode = requested if requested in ("fast", "balanced", "original") else "fast"
         self.data = data
         self.proc = None
         self.ready = False
+        self.device = None
         self.lock = asyncio.Lock()
         self.render = asyncio.Lock()
         self.last_use = 0
@@ -95,6 +98,20 @@ class Voice:
         self.url = f"http://127.0.0.1:{port}"
         runtime = self.home / "runtime"
         env = os.environ.copy()
+        # Keep language dictionaries, JIT caches and model caches in this
+        # portable installation, even when launched by the WebView2 host.
+        cache = runtime / "cache"
+        temp = cache / "temp"
+        temp.mkdir(parents=True, exist_ok=True)
+        env.update(TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp),
+                   XDG_CACHE_HOME=str(cache), HF_HOME=str(cache / "huggingface"),
+                   TORCH_HOME=str(cache / "torch"), TORCHINDUCTOR_CACHE_DIR=str(cache / "inductor"),
+                   CUDA_CACHE_PATH=str(cache / "cuda"), NUMBA_CACHE_DIR=str(cache / "numba"),
+                   TRITON_CACHE_DIR=str(cache / "triton"), MPLCONFIGDIR=str(cache / "mpl"),
+                   HF_HUB_DISABLE_TELEMETRY="1", TOKENIZERS_PARALLELISM="false")
+        dictionary = runtime / "Lib/site-packages/pyopenjtalk/open_jtalk_dic_utf_8-1.11"
+        if dictionary.is_dir():
+            env["OPEN_JTALK_DICT_DIR"] = str(dictionary)
         for name in ("AMADEUS_API_KEY", "AMADEUS_API_BASE", "AMADEUS_MODEL"):
             env.pop(name, None)
         self.secret = secrets.token_hex(32)
@@ -105,7 +122,8 @@ class Voice:
         self.ready = False
         # Only save startup diagnostics. The upstream process prints spoken text.
         self.proc = subprocess.Popen(
-            [str(runtime / "python.exe"), "-I", "-B", "-u", "-X", "utf8", str(WORKER),
+            [str(runtime / "python.exe"), "-I", "-X", f"pycache_prefix={cache / 'bytecode'}",
+             "-u", "-X", "utf8", str(WORKER),
              "-a", "127.0.0.1", "-p", str(port), "-c", str(cfg)],
             cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -138,6 +156,7 @@ class Voice:
                     with contextlib.suppress(httpx.HTTPError):
                         response = await client.get(self.url + "/ready", headers={"x-amadeus-voice": self.secret})
                         if response.is_success and response.text in {"cuda", "cpu"}:
+                            self.device = response.text
                             self.ready = True
                             self.last_use = time.time()
                             return
@@ -156,7 +175,8 @@ class Voice:
             try:
                 async with httpx.AsyncClient(trust_env=False, timeout=60) as client:
                     r = await client.post(self.url + "/tts", json=payload,
-                                          headers={"x-amadeus-voice": self.secret})
+                                          headers={"x-amadeus-voice": self.secret,
+                                                   "x-amadeus-mode": self.mode})
                     if not r.is_success or not r.content.startswith(b"RIFF"):
                         raise VoiceError("v5dev 没有返回有效的语音，本条回复仅显示字幕。")
                     if style is not None and r.headers.get("X-Voice-Style") != style:
@@ -176,5 +196,6 @@ class Voice:
             self.proc.terminate()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self.proc.wait(timeout=3)
+        self.device = None
         self.proc = None
         self.ready = False

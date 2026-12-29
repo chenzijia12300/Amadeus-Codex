@@ -52,18 +52,50 @@ def express(target, affect):
     return dict(target, pose=pose, strength=round(min(1, strength), 2), linger=round(min(6, linger), 2))
 
 
+def _distribute(text, segments):
+    """Align unequal sentence counts by duration proxy, preferring nearby pauses."""
+    if len(segments) < 2 or len(text) < len(segments) * 2:
+        return [text] * len(segments)
+    remaining = sum(map(len, segments))
+    parts = []
+    start = 0
+    for i, segment in enumerate(segments[:-1]):
+        length = (len(text) - start) * len(segment) / remaining
+        ideal = start + length
+        low = start + 2
+        high = len(text) - 2 * (len(segments) - 1 - i)
+        radius = max(3, round(length * .45))
+
+        def score(cut):
+            prev = text[cut - 1]
+            penalty = 0 if prev in _END else 1 if prev in "，、；：, " else radius
+            if text[cut] in "，、；：,。！？!?":
+                penalty += radius + 1
+            return abs(cut - ideal) + penalty
+
+        near = max(low, min(high, round(ideal)))
+        end = min(range(max(low, near-radius), min(high, near+radius)+1), key=score)
+        parts.append(text[start:end])
+        start = end
+        remaining -= len(segment)
+    parts.append(text[start:])
+    return parts
+
+
 def plan(pairs, affect=None):
     """One cue per utterance. A worker length split inherits the whole line's intent."""
     cues = []
     for tag, zh, ja, *extra in pairs:
         japanese, chinese = sentences(ja), sentences(zh)
         aligned = len(chinese) == len(japanese)
+        captions = chinese if aligned else _distribute(zh, japanese)
         for i, sentence in enumerate(japanese):
-            caption = chinese[i] if aligned else zh
+            caption = captions[i]
             # Do not project the first Chinese sentence onto every Japanese sentence.
             hint = extra[0] if extra and i == 0 else ""
             target = resolve(sentence, caption if aligned or len(japanese)==1 else "", tag, hint)
             target = express(target, affect or {})
-            for start in range(0, len(sentence), 350):
-                cues.append(dict(zh=caption, ja=sentence[start:start+350], **target))
+            chunks = [sentence[start:start+350] for start in range(0, len(sentence), 350)]
+            for sub, line in zip(_distribute(caption, chunks), chunks):
+                cues.append(dict(zh=sub, ja=line, **target))
     return cues

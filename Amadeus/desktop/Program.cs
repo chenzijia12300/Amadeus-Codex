@@ -28,6 +28,8 @@ internal static class Program {
     public static bool Testing { get { return Report != null; } }
     public static readonly UTF8Encoding Utf8 = new UTF8Encoding(false);
     public static readonly string ExeDir = Path.GetDirectoryName(Application.ExecutablePath);
+    public static bool Portable { get { return !Testing && File.Exists(Path.Combine(ExeDir, "portable.local")); } }
+    public static string Profile { get { return Portable ? Path.Combine(ExeDir, "Amadeus") : Root; } }
     static EventWaitHandle activation;
     static RegisteredWaitHandle watcher;
     static Mutex instance;
@@ -47,6 +49,7 @@ internal static class Program {
             Root = Path.Combine(Report, "测试配置");
             Environment.ExitCode = 1;
         }
+        if (Portable) Root = Path.Combine(ExeDir, "work", "desktop");
         try {
             if (!Testing) {
                 bool first;
@@ -219,7 +222,20 @@ internal static class Program {
         File.WriteAllText(Path.Combine(work,"contents.tsv"),index.ToString(),Utf8);
         if (Directory.Exists(dest))
             Directory.Move(dest,dest + ".incomplete-" + DateTime.UtcNow.Ticks);
-        Directory.Move(work,dest);
+        // File scanners may briefly hold one of the newly unpacked files.
+        // Retry only the atomic rename, never unpack over another install.
+        for (int attempt = 0; ; attempt++) {
+            try {
+                Directory.Move(work, dest);
+                break;
+            } catch (IOException ex) {
+                int code = ex.HResult & 0xffff;
+                if ((code != 5 && code != 32 && code != 33) || attempt >= 8 || Directory.Exists(dest)) throw;
+            } catch (UnauthorizedAccessException) {
+                if (attempt >= 8 || Directory.Exists(dest)) throw;
+            }
+            Thread.Sleep(Math.Min(2000, 150 << attempt));
+        }
     }
 
     public static void Fail(Exception e) {
