@@ -6,6 +6,16 @@
 
 [使用说明](CODEX.md) · [源码构建](BUILD.md) · [上游原版说明](README.upstream.md) · [源码许可](LICENSE) · [素材边界](ASSETS.md) · [第三方声明](THIRD_PARTY.md)
 
+## Windows x64 下载
+
+[下载 Codex 启动包 ZIP](https://github.com/chenzijia12300/Amadeus-Codex/releases/download/v1.0.1-codex.1/Amadeus-Codex-v1.0.1-codex.1-win-x64.zip) · [发布说明与 SHA-256](https://github.com/chenzijia12300/Amadeus-Codex/releases/tag/v1.0.1-codex.1) · [原版 v1.0.1 资源来源](https://github.com/shaanastasia795-cyber/Amadeus/releases/tag/v1.0.1)
+
+1. 阅读 [素材使用说明](ASSETS.md)。从上游取得获准使用的 `Amadeus-v1.0.1-win-x64.exe`，已有该版本可直接使用。
+2. 将本页的启动包解压到可写目录，双击 `Amadeus-Codex.exe`。若原版 EXE 和它放在一起，会自动识别。也可以在首次启动时选择原版文件。
+3. 在「设置 → 对话模型」选择「本机 Codex」，测试连接并保存。需要本机已登录的 Codex 与相应模型权限。电脑访问默认关闭，日语合成环境另配。
+
+启动器只读校验并复用本机原版资源，不运行或改写原版 EXE。默认使用独立的 `%LOCALAPPDATA%\Amadeus-Codex` 目录。通常只需首次启动时提供原版文件，重装或修复时请保留它。详见 [首次启动说明](START.txt)。
+
 ## 这次改了什么
 
 | 能力 | 在桌面里怎样使用 | 关键实现 |
@@ -19,7 +29,7 @@
 
 ## 从源码开始
 
-1. 按 [构建说明](BUILD.md) 准备 Windows x64、Python 3.12、Node.js、WebView2 及获准使用的资源。此仓库只发布源码和文档。上游发布的 EXE 用于恢复对应版本的资源，不含这里的 Codex 改动。
+1. 按 [构建说明](BUILD.md) 准备 Windows x64、Python 3.12、Node.js、WebView2 及获准使用的资源。GitHub Releases 另提供编译好的启动器。上游发布的 EXE 用于恢复对应版本的资源，不含这里的 Codex 改动。
 2. 安装并登录本机 Codex。当前代码检查账号是否可用 `gpt-6.3-astra` 和 `high` 推理强度。CLI 未被自动识别时，可通过 `AMADEUS_CODEX_EXE` 指定其绝对路径。
 3. 启动自行构建的桌面程序，在「设置 → 对话模型」选择「本机 Codex · GPT-6.3 Astra」，测试连接并保存接口。日语合成还需另行配置 GPT-SoVITS。
 4. 首次建议使用「仅聊天」。若只需回复技术问题，无需给电脑操作权限。
@@ -41,4 +51,4 @@
 
 感谢上游作者和贡献者。原项目及本仓库对程序源码的修改沿用 [GPL-3.0-only](LICENSE)。项目与原作权利人、上游维护者及 OpenAI 没有官方隶属关系。独立组件保留各自许可，详见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
-角色模型、语音权重、参考录音、场景和 SDK 另有授权要求，详见 [ASSETS.md](ASSETS.md)。本仓库不附带这些运行资源、打包 EXE、账号凭据、真实对话或私人记忆。原版的下载和配置说明可在 [上游 README](README.upstream.md) 查阅。
+角色模型、语音权重、参考录音、场景和 SDK 另有授权要求，详见 [ASSETS.md](ASSETS.md)。本仓库和公开启动包不附带这些运行资源、含素材的完整 EXE、账号凭据、真实对话或私人记忆。原版的下载和配置说明可在 [上游 README](README.upstream.md) 查阅。

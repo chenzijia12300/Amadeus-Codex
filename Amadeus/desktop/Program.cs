@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.IO.Compression;
@@ -13,16 +14,35 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
+#if CODEX_PATCH
+[assembly: AssemblyTitle("Amadeus × Codex")]
+[assembly: AssemblyProduct("Amadeus-Codex")]
+[assembly: AssemblyDescription("Amadeus v1.0.1 · 非官方 Codex 启动器")]
+[assembly: AssemblyVersion("1.0.1.1")]
+[assembly: AssemblyFileVersion("1.0.1.1")]
+[assembly: AssemblyInformationalVersion("1.0.1-codex.1")]
+#else
 [assembly: AssemblyTitle("Amadeus")]
 [assembly: AssemblyProduct("Amadeus")]
 [assembly: AssemblyDescription("Amadeus · 对话与记忆")]
 [assembly: AssemblyVersion("1.0.1.0")]
 [assembly: AssemblyFileVersion("1.0.1.0")]
 [assembly: AssemblyInformationalVersion("1.0.1")]
+#endif
 
 internal static class Program {
+#if CODEX_PATCH
+    public const string Title = "Amadeus × Codex";
+    const string ProfileName = "Amadeus-Codex";
+    const string PortableCache = "desktop-codex";
+    const string InstanceName = @"Local\Amadeus.Codex.";
+#else
     public const string Title = "Amadeus · 牧濑红莉栖";
-    public static string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Amadeus");
+    const string ProfileName = "Amadeus";
+    const string PortableCache = "desktop";
+    const string InstanceName = @"Local\Amadeus.Kurisu.";
+#endif
+    public static string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), ProfileName);
     public static string Runtime;
     public static string Report;
     public static bool Testing { get { return Report != null; } }
@@ -49,12 +69,12 @@ internal static class Program {
             Root = Path.Combine(Report, "测试配置");
             Environment.ExitCode = 1;
         }
-        if (Portable) Root = Path.Combine(ExeDir, "work", "desktop");
+        if (Portable) Root = Path.Combine(ExeDir, "work", PortableCache);
         try {
             if (!Testing) {
                 bool first;
-                instance = new Mutex(true, @"Local\Amadeus.Kurisu.Desktop.1", out first);
-                activation = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\Amadeus.Kurisu.Activate.1");
+                instance = new Mutex(true, InstanceName + "Desktop.1", out first);
+                activation = new EventWaitHandle(false, EventResetMode.AutoReset, InstanceName + "Activate.1");
                 if (!first) {
                     activation.Set();
                     return 0;
@@ -112,6 +132,13 @@ internal static class Program {
         try {
             int dark = 1;
             DwmSetWindowAttribute(window.Handle, 20, ref dark, sizeof(int));
+#if CODEX_PATCH
+            string cache = Path.Combine(Root, "Runtime", Package.Id);
+            if (!await Task.Run(() => Complete(cache)) && !Overlay.SelectOriginal(window)) {
+                window.Close();
+                return;
+            }
+#endif
             Runtime = await Task.Run(() => Unpack());
             if (window.IsDisposed) return;
             status.Text = "正在连接对话引擎…";
@@ -136,6 +163,9 @@ internal static class Program {
     static bool Complete(string dir) {
         string index = Path.Combine(dir,"contents.tsv");
         if (!File.Exists(index)) return false;
+#if CODEX_PATCH
+        return Overlay.Complete(dir, index);
+#else
         // Check the full manifest against the embedded ZIP directory. An empty or
         // truncated local index must never authorize removing a previous runtime.
         using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("Amadeus.package"))
@@ -148,6 +178,7 @@ internal static class Program {
             }
             return archive.Entries.Count > 0 && lines.ReadLine() == null;
         }
+#endif
     }
 
     static void CleanupRuntimes(string baseDir) {
@@ -197,29 +228,43 @@ internal static class Program {
             }
             input.Position = 0;
             using (var archive = new ZipArchive(input, ZipArchiveMode.Read)) {
-                long total = 0, done = 0;
-                int mark = -1;
-                foreach (var file in archive.Entries) total += file.Length;
-                foreach (var file in archive.Entries) {
-                    string target = Path.GetFullPath(Path.Combine(work,file.FullName.Replace('/','\\')));
-                    if (!target.StartsWith(work + "\\", StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException("无效的资源路径。");
-                    Directory.CreateDirectory(Path.GetDirectoryName(target));
-                    using (var src = file.Open())
-                    using (var dst = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
-                        src.CopyTo(dst);
-                    }
-                    index.AppendLine(file.Length.ToString() + "\t" + file.FullName);
-                    done += file.Length;
-                    int progress = (int)(100 * done / total);
-                    if (progress != mark) {
-                        mark = progress;
-                        Post(() => status.Text = "首次运行，正在准备本地资源…  " + progress + "%");
-                    }
-                }
+#if CODEX_PATCH
+                Post(() => status.Text = "正在校验原版 Amadeus v1.0.1…");
+                Overlay.WithOriginal(archive, files => Expand(files, work, index));
+#else
+                Expand(archive.Entries, work, index);
+#endif
             }
         }
         File.WriteAllText(Path.Combine(work,"contents.tsv"),index.ToString(),Utf8);
+        if (!Complete(work)) throw new InvalidDataException("本地运行文件校验失败。");
+        PublishRuntime(work, dest);
+    }
+
+    static void Expand(IEnumerable<ZipArchiveEntry> entries, string work, StringBuilder index) {
+        long total = 0, done = 0;
+        int mark = -1;
+        foreach (var file in entries) total += file.Length;
+        foreach (var file in entries) {
+            string target = Path.GetFullPath(Path.Combine(work,file.FullName.Replace('/','\\')));
+            if (!target.StartsWith(work + "\\", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("无效的资源路径。");
+            Directory.CreateDirectory(Path.GetDirectoryName(target));
+            using (var src = file.Open())
+            using (var dst = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+                src.CopyTo(dst);
+            }
+            index.AppendLine(file.Length.ToString() + "\t" + file.FullName);
+            done += file.Length;
+            int progress = (int)(100 * done / total);
+            if (progress != mark) {
+                mark = progress;
+                Post(() => status.Text = "首次运行，正在准备本地资源…  " + progress + "%");
+            }
+        }
+    }
+
+    static void PublishRuntime(string work, string dest) {
         if (Directory.Exists(dest))
             Directory.Move(dest,dest + ".incomplete-" + DateTime.UtcNow.Ticks);
         // File scanners may briefly hold one of the newly unpacked files.
@@ -244,7 +289,7 @@ internal static class Program {
         if (Testing) {
             File.WriteAllText(Path.Combine(Report,"error.txt"),e.ToString(),Utf8);
         } else {
-            MessageBox.Show("无法继续运行 Amadeus。\n\n" + text +
+            MessageBox.Show("无法继续运行 " + Title + "。\n\n" + text +
                 "\n\n请检查剩余磁盘空间与 Microsoft Edge WebView2 运行时。",Title,
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
         }

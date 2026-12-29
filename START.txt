@@ -1,0 +1,35 @@
+Amadeus × Codex  |  Windows x64  |  v1.0.1-codex.1
+2026-12-29  ·  非官方改版  ·  GPL-3.0-only
+
+只需要双击 Amadeus-Codex.exe，不需要编译程序。
+首次运行需要你自己获准使用的原版 Amadeus v1.0.1 Windows x64 EXE。
+
+一、准备
+  • Windows 10 或 11 x64，已安装 Microsoft Edge WebView2 运行时。
+  • 预留至少 3 GB 空间用于解包和缓存，另留出保存原版 EXE 所需的空间。
+  • 先阅读 ASSETS.md 和 THIRD_PARTY.md。原版文件从上游发布页取得。
+    https://github.com/shaanastasia795-cyber/Amadeus/releases/tag/v1.0.1
+  • 请选择 Amadeus-v1.0.1-win-x64.exe。原版完整文件为 1,945,763,328 字节。
+    SHA-256  e29443834a370e4265d72c1683c6bc806a01609e8f3a5b73a8618b36d8ea90f5
+
+二、启动
+  1. 解压到一个新的可写文件夹。请勿直接在 ZIP 预览中运行。
+  2. 双击 Amadeus-Codex.exe。原版可以放在同一目录，也可以在文件选择框里指定。
+     启动器只读校验原版，在本机加载资源。原版 EXE 不会被运行或修改。
+     如果提示校验失败，请核对上游版本与 SHA-256。更新或修复时可能再次需要原版。
+  3. 已登录本机 Codex 的用户可打开「设置 → 对话模型」，选「本机 Codex」，
+     测试连接并保存接口。本版检查 GPT-6.3 Astra High 的可用性。
+     也支持兼容 Chat Completions 的服务。对话会发给所选服务，可能产生用量。
+  4. 需要日语朗读时另配 GPT-SoVITS v5dev，详见 CODEX.md。
+     摄像头、麦克风和电脑完全访问默认关闭。完全访问可直接执行命令、改写文件，
+     不会逐条弹窗。请仅对可信任务开启，语音授权还需注意环境声及误识别。
+
+三、数据与来源
+  • 默认配置、记忆、运行文件在 %LOCALAPPDATA%\Amadeus-Codex 下，与原版分开。
+    不会自动迁移原版的对话或 API 密钥。请勿将自己的配置、缓存和任务目录上传。
+  • 启动器未作商业代码签名。请核对发布页的 ZIP SHA-256。
+    https://github.com/chenzijia12300/Amadeus-Codex/releases/tag/v1.0.1-codex.1
+  • 原作者 shaanastasia795-cyber。改版维护者 chenzijia12300。
+    https://github.com/chenzijia12300/Amadeus-Codex
+  • source.zip 内有对应版本源码和构建方法。程序许可见 LICENSE。
+    角色、语音、模型和场景等资源由各自权利人授权，本包不含这些资源。
